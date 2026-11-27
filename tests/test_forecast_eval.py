@@ -57,9 +57,9 @@ def test_predict_windows_maps_every_step_to_the_week_it_predicts():
                        return_x=True, return_y=True,
                        trainer_kwargs=dict(logger=False, enable_progress_bar=False))
     by_idx = dict(zip(df["Time_Idx"], df["O2_umol_L"]))
-    ti = pred.x["decoder_time_idx"].numpy()
-    y = pred.y[0].numpy()
-    lengths = pred.x["decoder_lengths"].numpy()
+    ti = pred.x["decoder_time_idx"].detach().cpu().numpy()
+    y = pred.y[0].detach().cpu().numpy()
+    lengths = pred.x["decoder_lengths"].detach().cpu().numpy()
     checked = 0
     for i in range(len(ti)):
         for h in range(lengths[i]):
