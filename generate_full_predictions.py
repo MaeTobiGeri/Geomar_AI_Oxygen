@@ -102,6 +102,12 @@ def decorate_axis(ax, df: pd.DataFrame, gap_positions: list):
     ax.set_xlabel("Date (compressed axis: gaps removed, dotted lines mark skipped time)")
 
 
+def _actual_line(df):
+    """Curve to draw for the actual O2: the interpolated series when available (display
+    only; the model never sees it), else the target column."""
+    return df["Actual_interp"].fillna(df["Actual"]) if "Actual_interp" in df.columns else df["Actual"]
+
+
 def plot_compressed_predictions(df, gap_positions, title, figsize=(20, 6)):
     x = np.arange(len(df))
     obs = (df["Observed"] == 1).to_numpy() if "Observed" in df.columns else np.ones(len(df), bool)
@@ -110,7 +116,8 @@ def plot_compressed_predictions(df, gap_positions, title, figsize=(20, 6)):
 
     ax.fill_between(x, df["P10"], df["P90"], color="tab:red", alpha=0.25, label="P10-P90 interval")
     ax.plot(x, df["P50"], color="tab:red", linewidth=1.2, label="Prediction (P50)")
-    ax.plot(x, df["Actual"], color="gray", linewidth=0.8, alpha=0.8, label="Actual (incl. interpolated)")
+    ax.plot(x, _actual_line(df), color="gray", linewidth=0.8, alpha=0.8,
+            label="Actual (interpolated between measurements, display only)")
     ax.scatter(x[obs], df["Actual"].to_numpy()[obs], s=10, color="black", zorder=3,
                label="Real measurement (scored)")
 
@@ -125,7 +132,7 @@ def plot_compressed_predictions(df, gap_positions, title, figsize=(20, 6)):
 def plot_compressed_residuals(df, gap_positions, figsize=(20, 4)):
     x = np.arange(len(df))
     obs = (df["Observed"] == 1).to_numpy() if "Observed" in df.columns else np.ones(len(df), bool)
-    residuals = (df["Actual"] - df["P50"]).to_numpy()
+    residuals = (_actual_line(df) - df["P50"]).to_numpy()
     fig, ax = plt.subplots(figsize=figsize)
     decorate_axis(ax, df, gap_positions)
 
@@ -193,8 +200,8 @@ def plot_compressed_predictions_interactive(df, gap_positions, title):
                              name="P10-P90 interval", hoverinfo="skip"))
     fig.add_trace(go.Scatter(x=x, y=df["P50"], mode="lines", line=dict(color="crimson", width=1.5),
                              name="Prediction (P50)", customdata=custom, hovertemplate=hover))
-    fig.add_trace(go.Scatter(x=x, y=df["Actual"], mode="lines", line=dict(color="gray", width=1),
-                             name="Actual (incl. interpolated)", customdata=custom, hovertemplate=hover))
+    fig.add_trace(go.Scatter(x=x, y=_actual_line(df), mode="lines", line=dict(color="gray", width=1),
+                             name="Actual (interpolated, display only)", customdata=custom, hovertemplate=hover))
     fig.add_trace(go.Scatter(x=x[obs], y=df["Actual"].to_numpy()[obs], mode="markers",
                              marker=dict(color="black", size=5), name="Real measurement",
                              customdata=custom[obs], hovertemplate=hover))
@@ -295,8 +302,9 @@ def main():
 
     h1 = table[table["Horizon"] == 1].sort_values("Date").reset_index(drop=True)
     predictions_path = output_path / "predictions.csv"
-    h1[["Date", "Actual", "P10", "P50", "P90", "Split", "Observed",
-        "Baseline_persistence", "Baseline_climatology"]].to_csv(predictions_path, index=False)
+    h1[[c for c in ["Date", "Actual", "Actual_interp", "P10", "P50", "P90", "Split", "Observed",
+                    "Baseline_persistence", "Baseline_climatology"] if c in h1.columns]
+       ].to_csv(predictions_path, index=False)
     print(f"  Saved: {predictions_path} (horizon 1)")
 
     print("\nCalculating metrics (real O2 observations only)...")

@@ -122,8 +122,11 @@ def create_trainer(
         verbose=True,
     )
 
-    # Checkpoint callback with FIXED PATH (SPEC.md §11 pitfall)
-    checkpoint_callback = pl.callbacks.ModelCheckpoint(
+    # Checkpoint callback with FIXED PATH (SPEC.md §11 pitfall).
+    # enable_version_counter=False: OVERWRITE best_model.ckpt / last.ckpt from a previous
+    # run. With the default, Lightning silently wrote best_model-v1.ckpt while every
+    # downstream step kept loading the OLD best_model.ckpt (Nov 2026 run).
+    checkpoint_kwargs = dict(
         dirpath=checkpoint_path,
         filename="best_model",
         monitor="val_loss",
@@ -131,6 +134,12 @@ def create_trainer(
         save_top_k=1,
         save_last=True,  # Also save last checkpoint for resume
     )
+    try:
+        checkpoint_callback = pl.callbacks.ModelCheckpoint(
+            enable_version_counter=False, **checkpoint_kwargs
+        )
+    except TypeError:  # Lightning < 2.1 has no enable_version_counter
+        checkpoint_callback = pl.callbacks.ModelCheckpoint(**checkpoint_kwargs)
 
     # Learning rate monitor
     lr_monitor = pl.callbacks.LearningRateMonitor(logging_interval="epoch")

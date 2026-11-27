@@ -1,0 +1,89 @@
+{
+  "training_date": "2026-11-27T15:41:12.938203",
+  "hyperparameters": {
+    "hidden_size": 24,
+    "attention_head_size": 2,
+    "dropout": 0.0018552176485959273,
+    "hidden_continuous_size": 20,
+    "learning_rate": 0.0043781303642102315,
+    "lstm_layers": 2,
+    "gradient_clip_val": 0.3566599879501554
+  },
+  "features": [
+    "encoder_length",
+    "O2_umol_L_center",
+    "O2_umol_L_scale",
+    "month_sin",
+    "month_cos",
+    "relative_time_idx",
+    "Temp_C",
+    "Salinity",
+    "NO3",
+    "NO2",
+    "PO4",
+    "Silicate",
+    "Season_sin",
+    "Season_cos",
+    "Days_since_prev",
+    "O2_last_obs",
+    "Weeks_since_O2_obs",
+    "Surface_Temp_C",
+    "Surface_O2_umol_L",
+    "Vertical_Temp_Grad",
+    "Vertical_O2_Grad",
+    "Depth1_Chl_a_lag2W",
+    "Depth1_Nitrat_lag2W",
+    "Depth1_Phosphat_lag2W",
+    "Depth1_Temp_lag2W",
+    "O2_Derivative_1W"
+  ],
+  "weight_configuration": {
+    "thresholds": {
+      "watch": 80.0,
+      "hypoxic": 60.0,
+      "severe": 30.0
+    },
+    "tier_weights": {
+      "normoxic": 1.0,
+      "watch": 2.0,
+      "hypoxic": 4.0,
+      "severe": 6.0
+    },
+    "filled_target_weight": 0.25
+  },
+  "dataset_info": {
+    "total_samples": 1752,
+    "train_samples": 1401,
+    "val_samples": 351,
+    "date_range": {
+      "start": "1988-10-17 00:00:00",
+      "end": "2023-11-13 00:00:00"
+    },
+    "train_date_range": {
+      "start": "1988-10-17 00:00:00",
+      "end": "2016-10-10 00:00:00"
+    },
+    "val_date_range": {
+      "start": "2016-10-17 00:00:00",
+      "end": "2023-11-13 00:00:00"
+    },
+    "encoder_length": 52,
+    "decoder_length": 4,
+    "batch_size": 32,
+    "start_date": "1988-01-01",
+    "use_reanalysis": true,
+    "scored_observations": {
+      "train": 344,
+      "val": 72
+    },
+    "validation_result": {
+      "mae": 39.01791647551018,
+      "rmse": 53.26896716203756,
+      "bias": 8.641995992204814,
+      "picp_p10_p90": 0.6996466431095406,
+      "persistence_mae": 79.27049469964665,
+      "climatology_mae": 46.284129798282585,
+      "n_scored": 283
+    }
+  }
+}

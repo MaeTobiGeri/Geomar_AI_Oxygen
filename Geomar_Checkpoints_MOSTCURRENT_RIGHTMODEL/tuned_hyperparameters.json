@@ -1,0 +1,29 @@
+{
+  "hyperparameters": {
+    "hidden_size": 24,
+    "attention_head_size": 2,
+    "dropout": 0.0018552176485959273,
+    "hidden_continuous_size": 20,
+    "learning_rate": 0.0043781303642102315,
+    "lstm_layers": 2,
+    "gradient_clip_val": 0.3566599879501554,
+    "encoder_length": 52,
+    "batch_size": 32,
+    "decoder_length": 4
+  },
+  "objective": "mae",
+  "objective_value": 25.022613858861057,
+  "validation_metrics": {
+    "val_mae": 25.022613858861057,
+    "val_rmse": 37.29548886745248,
+    "val_bias": 2.0812736998337056,
+    "val_picp": 0.7202797202797203,
+    "val_tier_mae": 24.225542587029352,
+    "val_hypoxia_recall": 0.896551724137931,
+    "val_hypoxia_precision": 0.9122807017543859,
+    "climatology_mae": 45.84974418962188,
+    "persistence_mae": 80.41723776223778,
+    "n_scored": 286.0
+  },
+  "trial_number": 20
+}

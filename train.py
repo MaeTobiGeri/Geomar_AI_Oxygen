@@ -309,21 +309,34 @@ def main():
     print("\n" + "="*80)
     print("TRAINING COMPLETE")
     print("="*80)
-    print(f"Best model checkpoint: {args.checkpoint_path}/best_model.ckpt")
+    # Use the file THIS run actually wrote (not a hard-coded name that may be a stale
+    # checkpoint from an earlier run). Downstream steps (notebook, generate_full_predictions,
+    # app) load best_model.ckpt, so make sure that name holds this run's model.
+    canonical_path = Path(args.checkpoint_path) / "best_model.ckpt"
+    written = trainer.checkpoint_callback.best_model_path
+    best_model_path = Path(written) if written else None
+    if best_model_path is not None and best_model_path.exists() and best_model_path != canonical_path:
+        import shutil
+        shutil.copy2(best_model_path, canonical_path)
+        print(f"Copied {best_model_path.name} -> {canonical_path.name}")
+        best_model_path = canonical_path
+    print(f"Best model checkpoint: {best_model_path}")
     print(f"Training metadata: {args.checkpoint_path}/training_metadata.json")
+    dataset_info["checkpoint_file"] = str(best_model_path)
 
     # Honest evaluation of the best checkpoint: forecasts mapped to the week they predict,
     # scored on real O2 observations only, next to the persistence/climatology baselines.
     # (Lightning's val_MAE/val_RMSE are averaged per batch over ALL weeks incl. imputed
     # ones and are not comparable to these numbers.)
     print("\nEvaluating best checkpoint (real observations only)...")
-    best_model_path = Path(args.checkpoint_path) / "best_model.ckpt"
     best = tft
-    if best_model_path.exists():
+    if best_model_path is not None and best_model_path.exists():
         try:
             best = forecast_eval.load_model(str(best_model_path))
-        except Exception as e:  # e.g. stale checkpoint with another architecture
+        except Exception as e:
             print(f"Warning: could not load {best_model_path} ({e}); evaluating the in-memory model.")
+    else:
+        print("Warning: no checkpoint was written this run; evaluating the in-memory model.")
     forecasts = forecast_eval.predict_windows(best, df_labeled)
     table = forecast_eval.attach_truth_and_baselines(forecasts, df_labeled, val_df["Date"].min())
     results = metrics.evaluate_forecast_table(table)

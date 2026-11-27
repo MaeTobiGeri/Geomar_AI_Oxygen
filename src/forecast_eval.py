@@ -17,18 +17,47 @@ import pandas as pd
 from pytorch_forecasting import TimeSeriesDataSet
 
 TARGET = "O2_umol_L"
+PLOT_COLUMN = "O2_umol_L_interp"  # interpolated O2, for plots only (pipeline.O2_PLOT_COLUMN)
 CLIMATOLOGY_HALF_WINDOW_WEEKS = 3
 
 
+def _checkpoint_for_cpu(checkpoint_path: str):
+    """Checkpoint as an in-memory file that loads on a machine WITHOUT a GPU.
+
+    The loss/metric objects (torchmetrics) pickled in the hyperparameters remember the
+    device they were trained on; moving the model to CPU then tries to allocate on CUDA
+    ("Torch not compiled with CUDA enabled"). Reset that remembered device to CPU."""
+    import io
+    import torch
+
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    for value in ckpt.get("hyper_parameters", {}).values():
+        if isinstance(value, torch.nn.Module):
+            for module in value.modules():
+                if hasattr(module, "_device"):
+                    module._device = torch.device("cpu")
+    buffer = io.BytesIO()
+    torch.save(ckpt, buffer)
+    buffer.seek(0)
+    return buffer
+
+
 def load_model(checkpoint_path: str):
-    """Load a trained TFT checkpoint (our own files, so full unpickling is trusted)."""
+    """Load a trained TFT checkpoint (our own files, so full unpickling is trusted).
+
+    Works for GPU-trained checkpoints on CPU-only machines too (dashboard, local
+    analysis); Trainer.predict moves the model to the GPU when one is available."""
+    import torch
     from pytorch_forecasting import TemporalFusionTransformer
+
+    source = checkpoint_path if torch.cuda.is_available() else _checkpoint_for_cpu(checkpoint_path)
+    kwargs = dict(strict=False, map_location=torch.device("cpu"))
     try:
-        model = TemporalFusionTransformer.load_from_checkpoint(
-            checkpoint_path, strict=False, weights_only=False
-        )
+        model = TemporalFusionTransformer.load_from_checkpoint(source, weights_only=False, **kwargs)
     except TypeError:  # older Lightning without the weights_only argument
-        model = TemporalFusionTransformer.load_from_checkpoint(checkpoint_path, strict=False)
+        if hasattr(source, "seek"):
+            source.seek(0)
+        model = TemporalFusionTransformer.load_from_checkpoint(source, **kwargs)
     model.eval()
     return model
 
@@ -121,9 +150,13 @@ def attach_truth_and_baselines(
     Baseline_persistence  the last REAL O2 measurement at or before Origin_Date
                           (what you would forecast with no model at all)
     Baseline_climatology  mean observed O2 for that time of year, training period only
-    """
-    cols = ["Time_Idx", TARGET] + (["O2_observed"] if "O2_observed" in df.columns else [])
-    t = forecasts.merge(df[cols], on="Time_Idx", how="left").rename(columns={TARGET: "Actual"})
+
+    Actual is the model's target column: with causal imputation it equals the real
+    measurement on measured weeks (the only weeks that are scored) and the last measurement
+    carried forward elsewhere. Actual_interp is the interpolated curve, for plots only."""
+    cols = ["Time_Idx", TARGET] + [c for c in ("O2_observed", PLOT_COLUMN) if c in df.columns]
+    t = forecasts.merge(df[cols], on="Time_Idx", how="left").rename(
+        columns={TARGET: "Actual", PLOT_COLUMN: "Actual_interp"})
     if "O2_observed" in t.columns:
         t = t.rename(columns={"O2_observed": "Observed"})
         obs = df[df["O2_observed"] == 1][["Date", TARGET]]

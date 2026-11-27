@@ -11,6 +11,11 @@ labels/weights, then the clean-up that used to be a bare `dropna()` in six place
 2. Rows before `start_date` (default 1988-01-01) are removed. Earlier data is sparse,
    separated from the rest by a ~20-year gap, and pre-dates the reanalysis.
 3. Only NaNs in columns the model actually uses drop a row.
+
+Imputation is CAUSAL by default (pipeline.CAUSAL_IMPUTATION): every input value of a
+week only uses measurements taken at or before that week. Consequently a non-measured
+week's target is just the last measurement carried forward (a stale copy, not an
+estimate), so it always gets loss weight 0 - only real measurements are learned from.
 """
 
 import pandas as pd
@@ -36,6 +41,7 @@ def build_model_frame(
     start_date: str | None = MODEL_START_DATE,
     filled_target_weight: float | None = None,
     verbose: bool = True,
+    causal: bool | None = None,
 ) -> pd.DataFrame:
     """Return the cleaned, labeled 25 m weekly frame ready for src/dataset.py.
 
@@ -46,12 +52,22 @@ def build_model_frame(
         filled_target_weight: Loss-weight multiplier for imputed targets
             (None -> labeling.FILLED_TARGET_WEIGHT).
         verbose: Print a short summary of what was kept/dropped.
+        causal: Past-only imputation (None -> pipeline.CAUSAL_IMPUTATION).
     """
     log = print if verbose else (lambda *a, **k: None)
+    if causal is None:
+        causal = pipeline.CAUSAL_IMPUTATION
+    if causal:
+        requested = labeling.FILLED_TARGET_WEIGHT if filled_target_weight is None else filled_target_weight
+        if requested:
+            log(f"[prepare] filled_target_weight={requested} ignored: with causal imputation a "
+                f"non-measured week's target is a stale copy, so its weight is 0")
+        filled_target_weight = 0.0
+    log(f"[prepare] Imputation: {'CAUSAL (past values only)' if causal else 'LEGACY interpolation (leaks future values!)'}")
 
     df_combined = data_ingestion.load_and_clean_boknis_data()
     df_weekly = pipeline.prepare_weekly_series(
-        df_combined, use_reanalysis=use_reanalysis, allow_download=allow_download
+        df_combined, use_reanalysis=use_reanalysis, allow_download=allow_download, causal=causal
     )
     df_25m = labeling.select_target_series(df_weekly)
     df_features = features.engineer_features(df_25m, df_weekly)

@@ -24,6 +24,10 @@ from pytorch_forecasting import TemporalFusionTransformer
 # Hypoxia thresholds from SPEC.md §6.1 - same values used for training weights
 THRESHOLDS = dict(labeling.THRESHOLDS)
 
+# O2 curve shown in charts: interpolated between real measurements (display only). The
+# model's own O2 column is the last measurement carried forward (causal inputs).
+O2_DISPLAY = "O2_umol_L_interp"
+
 # Forecast horizon bounds (weeks) - empirically established from Phase 9
 # Conservative: use decoder_length as max reliable horizon
 MIN_HORIZON = 1
@@ -164,7 +168,7 @@ def plot_forecast(historical_data: pd.DataFrame, forecast: dict, show_history_we
     # Plot historical observations
     fig.add_trace(go.Scatter(
         x=hist_data['Date'],
-        y=hist_data['O2_umol_L'],
+        y=hist_data[O2_DISPLAY],
         mode='lines+markers',
         name='Historical O₂',
         line=dict(color='#1f77b4', width=2),  # Blue color for better visibility
@@ -182,7 +186,7 @@ def plot_forecast(historical_data: pd.DataFrame, forecast: dict, show_history_we
         if len(actual_data) > 0:
             fig.add_trace(go.Scatter(
                 x=actual_data['Date'],
-                y=actual_data['O2_umol_L'],
+                y=actual_data[O2_DISPLAY],
                 mode='lines+markers',
                 name='Actual O₂ (Ground Truth)',
                 line=dict(color='green', width=3),
@@ -472,7 +476,7 @@ def main():
                         break  # Don't go beyond what model predicted
                     closest = actual_data.iloc[(actual_data['Date'] - fdate).abs().argsort()[:1]]
                     if len(closest) > 0 and abs((closest.iloc[0]['Date'] - fdate).days) <= 7:
-                        actual_values.append(closest.iloc[0]['O2_umol_L'])
+                        actual_values.append(closest.iloc[0][O2_DISPLAY])
                     else:
                         actual_values.append(np.nan)
 
@@ -520,7 +524,7 @@ def main():
                         break
                     closest = actual_data.iloc[(actual_data['Date'] - fdate).abs().argsort()[:1]]
                     if len(closest) > 0 and abs((closest.iloc[0]['Date'] - fdate).days) <= 7:
-                        actual_col.append(closest.iloc[0]['O2_umol_L'])
+                        actual_col.append(closest.iloc[0][O2_DISPLAY])
                     else:
                         actual_col.append(np.nan)
 

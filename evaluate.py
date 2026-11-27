@@ -416,7 +416,8 @@ def plot_event_studies(
         fig, ax = plt.subplots(figsize=(12, 6))
 
         # Plot observed oxygen levels
-        ax.plot(df_window['Date'], df_window['O2_umol_L'], 'ko-',
+        o2_col = 'O2_umol_L_interp' if 'O2_umol_L_interp' in df_window else 'O2_umol_L'
+        ax.plot(df_window['Date'], df_window[o2_col], 'ko-',
                 label='Observed O₂', linewidth=2, markersize=5)
 
         # Threshold lines

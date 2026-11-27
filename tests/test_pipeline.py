@@ -40,10 +40,11 @@ def _single_depth_frame(o2_values: list[float]) -> pd.DataFrame:
     return frame
 
 
-def test_short_gap_is_fully_interpolated_and_edges_are_filled():
+def test_legacy_mode_interpolates_short_gaps_and_fills_edges():
+    # LEGACY (causal=False, leaks future values - kept only for comparison):
     # leading NaN, 10.0, an 8-week interior gap (exactly at the limit), 20.0, trailing NaNs
     o2 = [np.nan, 10.0] + [np.nan] * 8 + [20.0] + [np.nan] * 3
-    result = prepare_weekly_series(_single_depth_frame(o2))
+    result = prepare_weekly_series(_single_depth_frame(o2), causal=False)
 
     assert result["O2_umol_L"].notna().all()
     assert result["O2_umol_L"].iloc[0] == pytest.approx(10.0)  # leading edge -> bfilled
@@ -77,3 +78,56 @@ def test_target_provenance_flags():
 
     assert result["O2_observed"].tolist() == [0.0, 1.0, 0.0, 0.0, 1.0, 0.0]
     assert result["O2_edge_filled"].tolist() == [1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+
+def test_causal_mode_only_carries_past_measurements_forward():
+    o2 = [np.nan, 10.0, np.nan, np.nan, 20.0, np.nan]
+    result = prepare_weekly_series(_single_depth_frame(o2))  # causal is the default
+
+    # no back-fill before the first measurement, no interpolation toward the next one
+    assert np.isnan(result["O2_umol_L"].iloc[0])
+    assert result["O2_umol_L"].tolist()[1:] == [10.0, 10.0, 10.0, 20.0, 20.0]
+    # the interpolated curve still exists, for plots only
+    assert result["O2_umol_L_interp"].iloc[2] == pytest.approx(10.0 + 10.0 / 3)
+
+
+def test_causal_mode_respects_carry_forward_limit():
+    o2 = [10.0] + [np.nan] * 10 + [20.0]
+    result = prepare_weekly_series(_single_depth_frame(o2))
+
+    assert result["O2_umol_L"].iloc[1:9].tolist() == [10.0] * 8  # limit = 8 weeks
+    assert result["O2_umol_L"].iloc[9:11].isna().all()
+
+
+def test_causal_inputs_do_not_change_when_future_data_changes():
+    """Leakage test: altering measurements AFTER week k must not alter any value at weeks <= k."""
+    o2 = [100.0, np.nan, np.nan, np.nan, 60.0, np.nan, np.nan, np.nan, 20.0, np.nan]
+    base = _single_depth_frame(o2)
+    future = base.copy()
+    future.loc[4:, ["O2_umol_L", "Temp_C", "NO3"]] = [[5.0, 9.0, 9.0]] * (len(base) - 4)
+
+    cols = ["O2_umol_L", "Temp_C", "NO3"]
+    a = prepare_weekly_series(base)[cols].iloc[:4]
+    b = prepare_weekly_series(future)[cols].iloc[:4]
+    pd.testing.assert_frame_equal(a, b)
+
+    # sanity: the legacy interpolation DOES leak, so this test can detect it
+    a = prepare_weekly_series(base, causal=False)[cols].iloc[:4]
+    b = prepare_weekly_series(future, causal=False)[cols].iloc[:4]
+    assert not a.equals(b)
+
+
+def test_reanalysis_is_lagged_in_causal_mode(monkeypatch):
+    from src import copernicus_reanalysis, pipeline
+
+    o2 = [10.0] + [np.nan] * 20  # one measurement, then a long gap the reanalysis fills
+    frame = _single_depth_frame(o2)
+    dates = pd.date_range("2019-06-03", periods=60, freq="W-MON")
+    reanalysis = pd.DataFrame({"Date": dates, "Depth_m": 25.0,
+                               "O2_umol_L": np.arange(len(dates), dtype=float)})
+    monkeypatch.setattr(copernicus_reanalysis, "load_or_fetch_reanalysis", lambda **k: reanalysis)
+
+    result = prepare_weekly_series(frame, use_reanalysis=True).set_index("Date")
+    week = pd.Timestamp("2020-04-06")  # beyond the 8-week carry-forward -> reanalysis
+    lagged = week - pd.Timedelta(weeks=pipeline.REANALYSIS_CAUSAL_LAG_WEEKS)
+    assert result.loc[week, "O2_umol_L"] == reanalysis.set_index("Date").loc[lagged, "O2_umol_L"]
