@@ -19,6 +19,28 @@ import pandas as pd
 # Module-level constant: flag to include/exclude O2_Derivative_1W (SPEC.md §5).
 INCLUDE_O2_DERIVATIVE = True
 
+# Single source of truth for the model's input columns (used by src/dataset.py and by
+# src/prepare.py to decide which NaNs drop a row). The target O2_umol_L is fed to the
+# encoder automatically by pytorch-forecasting.
+MODEL_KNOWN_REALS = ["month_sin", "month_cos"]
+MODEL_UNKNOWN_REALS = [
+    # Core physical measurements at 25m
+    "Temp_C", "Salinity", "NO3", "NO2", "PO4", "Silicate",
+    # Calendar / data freshness. Years_since_start (forces extrapolation into the
+    # validation years) and Segment_ID (an arbitrary gap counter) are deliberately NOT inputs.
+    "Season_sin", "Season_cos", "Days_since_prev",
+    # Last real (non-interpolated) O2 measurement and its age
+    "O2_last_obs", "Weeks_since_O2_obs",
+    # Surface readings (1m depth)
+    "Surface_Temp_C", "Surface_O2_umol_L",
+    # Vertical gradients (stratification proxies)
+    "Vertical_Temp_Grad", "Vertical_O2_Grad",
+    # Depth 1 lagged features (2-week lag)
+    "Depth1_Chl_a_lag2W", "Depth1_Nitrat_lag2W", "Depth1_Phosphat_lag2W", "Depth1_Temp_lag2W",
+    # Week-over-week O2 change (only present when INCLUDE_O2_DERIVATIVE)
+    "O2_Derivative_1W",
+]
+
 
 def add_surface_readings(df_25m: pd.DataFrame, df_all_depths: pd.DataFrame) -> pd.DataFrame:
     """Reindex 1 m surface readings onto the 25 m series' dates, giving each 25 m row
@@ -50,6 +72,25 @@ def add_o2_derivative(df: pd.DataFrame) -> pd.DataFrame:
     whether removing it changes tail-prediction accuracy before assuming it's safe."""
     df = df.copy()
     df["O2_Derivative_1W"] = df["O2_umol_L"].diff(periods=1)
+    return df
+
+
+def add_last_observation(df: pd.DataFrame) -> pd.DataFrame:
+    """Causal "what did the last real cruise measure" features.
+
+    The O2 target is linearly interpolated between monthly cruises, so its encoder history
+    mixes real and imputed values. These two inputs tell the model what the most recent
+    REAL measurement was and how stale it is:
+      O2_last_obs         last observed O2 at or before this week (forward-filled only)
+      Weeks_since_O2_obs  weeks since that measurement (0 = measured this week)
+    Requires the O2_observed flag from pipeline.prepare_weekly_series; a no-op without it."""
+    if "O2_observed" not in df.columns:
+        return df
+    df = df.sort_values("Date").copy()
+    observed = df["O2_observed"] == 1
+    df["O2_last_obs"] = df["O2_umol_L"].where(observed).ffill()
+    last_obs_date = df["Date"].where(observed).ffill()
+    df["Weeks_since_O2_obs"] = (df["Date"] - last_obs_date).dt.days / 7.0
     return df
 
 
@@ -114,6 +155,8 @@ def engineer_features(df_25m: pd.DataFrame, df_all_depths: pd.DataFrame) -> pd.D
 
     if INCLUDE_O2_DERIVATIVE:
         df = add_o2_derivative(df)
+
+    df = add_last_observation(df)
 
     # Add depth 1 features with 2-week lag
     df = add_depth1_features_lagged(df, df_all_depths)

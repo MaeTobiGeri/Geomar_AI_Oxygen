@@ -78,3 +78,15 @@ def test_identify_hypoxic_episodes_groups_consecutive_weeks():
     assert len(episodes) == 2
     assert episodes["duration_weeks"].tolist() == [3, 1]
     assert episodes["min_o2"].tolist() == [20.0, 50.0]
+
+
+def test_filled_targets_get_filled_target_weight():
+    df = _weekly_frame([90.0, 70.0, 45.0, 10.0]).assign(O2_observed=[1.0, 0.0, 1.0, 0.0])
+
+    result = add_sample_weight(df, filled_target_weight=0.0)
+    assert result["sample_weight"].tolist() == [
+        TIER_WEIGHTS["normoxic"], 0.0, TIER_WEIGHTS["hypoxic"], 0.0
+    ]
+
+    result = add_sample_weight(df, filled_target_weight=0.5)
+    assert result["sample_weight"].iloc[1] == pytest.approx(0.5 * TIER_WEIGHTS["watch"])

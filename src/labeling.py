@@ -26,12 +26,20 @@ THRESHOLDS = {
 }
 
 # Sample weight by tier, used by src/dataset.py's TimeSeriesDataSet(weight=...) (SPEC.md §6.5).
+# Rebalanced from 1/3/6/12: the steeper tiers pulled the median ~8-11 umol/L too low on
+# average and produced many false hypoxia alarms (precision 0.64 in the Nov 2026 run).
 TIER_WEIGHTS = {
     "normoxic": 1.0,
-    "watch": 3.0,
-    "hypoxic": 6.0,
-    "severe": 12.0,
+    "watch": 2.0,
+    "hypoxic": 4.0,
+    "severe": 6.0,
 }
+
+# Loss-weight multiplier for weeks whose O2 target is NOT a real measurement (linear
+# interpolation between cruises or Copernicus reanalysis; see pipeline.TARGET_FLAG_COLUMNS).
+# 0.0 = the model is only trained and scored on real observations. Imputed weeks still
+# feed the encoder as inputs. Raise (e.g. 0.25) if training becomes too sparse/noisy.
+FILLED_TARGET_WEIGHT = 0.0
 
 
 def select_target_series(weekly_df: pd.DataFrame) -> pd.DataFrame:
@@ -47,7 +55,11 @@ def add_oxygen_deficit(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def add_sample_weight(df: pd.DataFrame, reanalysis_penalty: float = 0.5) -> pd.DataFrame:
+def add_sample_weight(
+    df: pd.DataFrame,
+    reanalysis_penalty: float = 0.5,
+    filled_target_weight: float | None = None,
+) -> pd.DataFrame:
     """Tiered loss weight by severity; NaN where O2 is unknown, so an unlabeled week isn't
     mistaken for a confidently-normoxic one downstream.
 
@@ -56,6 +68,9 @@ def add_sample_weight(df: pd.DataFrame, reanalysis_penalty: float = 0.5) -> pd.D
         reanalysis_penalty: Multiplier for samples with reanalysis data (0.0-1.0).
                            Default 0.5 means reanalysis samples get 50% weight.
                            Set to 1.0 to treat reanalysis equal to observations.
+        filled_target_weight: Multiplier for weeks whose target is imputed (O2_observed
+                           == 0). Defaults to FILLED_TARGET_WEIGHT. Ignored when the
+                           frame has no O2_observed column.
 
     Returns:
         DataFrame with sample_weight column added, adjusted for reanalysis data source
@@ -84,15 +99,23 @@ def add_sample_weight(df: pd.DataFrame, reanalysis_penalty: float = 0.5) -> pd.D
         penalty_factor = 1 - df["reanalysis_fraction"] * (1 - reanalysis_penalty)
         df["sample_weight"] = df["sample_weight"] * penalty_factor
 
+    if "O2_observed" in df.columns:
+        if filled_target_weight is None:
+            filled_target_weight = FILLED_TARGET_WEIGHT
+        observed = df["O2_observed"] == 1
+        df["sample_weight"] = df["sample_weight"].where(
+            observed | df["sample_weight"].isna(), df["sample_weight"] * filled_target_weight
+        )
+
     return df
 
 
-def label_hypoxia_risk(weekly_df: pd.DataFrame) -> pd.DataFrame:
+def label_hypoxia_risk(weekly_df: pd.DataFrame, filled_target_weight: float | None = None) -> pd.DataFrame:
     """The 25 m series with `oxygen_deficit` and `sample_weight` added, ready for
     src/dataset.py."""
     target = select_target_series(weekly_df)
     target = add_oxygen_deficit(target)
-    target = add_sample_weight(target)
+    target = add_sample_weight(target, filled_target_weight=filled_target_weight)
     return target
 
 

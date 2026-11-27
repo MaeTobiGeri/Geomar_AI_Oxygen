@@ -1,0 +1,192 @@
+"""Batched multi-horizon forecasts with correct date alignment, plus baselines.
+
+Replaces the old one-`predict()`-call-per-row loop in generate_full_predictions.py, which
+(1) labeled each forecast with the date 3 weeks after the week it actually predicted
+(predict=True decodes the LAST `decoder_length` rows of the context, but the result was
+stored under the context's final date), (2) kept only horizon 1, (3) fitted a fresh
+target normalizer on the full data instead of the one the model was trained with, and
+(4) took 30-60 minutes.
+
+Here every forecast window is predicted in one call. Each output step is mapped to its
+own target week through `x["decoder_time_idx"]`, so alignment is exact by construction,
+including across gaps (allow_missing_timesteps).
+"""
+
+import numpy as np
+import pandas as pd
+from pytorch_forecasting import TimeSeriesDataSet
+
+TARGET = "O2_umol_L"
+CLIMATOLOGY_HALF_WINDOW_WEEKS = 3
+
+
+def load_model(checkpoint_path: str):
+    """Load a trained TFT checkpoint (our own files, so full unpickling is trusted)."""
+    from pytorch_forecasting import TemporalFusionTransformer
+    try:
+        model = TemporalFusionTransformer.load_from_checkpoint(
+            checkpoint_path, strict=False, weights_only=False
+        )
+    except TypeError:  # older Lightning without the weights_only argument
+        model = TemporalFusionTransformer.load_from_checkpoint(checkpoint_path, strict=False)
+    model.eval()
+    return model
+
+
+def build_dataset_like_model(model, df: pd.DataFrame, min_prediction_idx: int | None = None) -> TimeSeriesDataSet:
+    """TimeSeriesDataSet over `df` with the SAME features, encoders and scalers the model
+    was trained with (stored in the checkpoint as `model.dataset_parameters`)."""
+    kwargs = {}
+    if min_prediction_idx is not None:
+        kwargs["min_prediction_idx"] = int(min_prediction_idx)
+    return TimeSeriesDataSet.from_parameters(
+        model.dataset_parameters, df, predict=False, stop_randomization=True, **kwargs
+    )
+
+
+def predict_windows(
+    model,
+    df: pd.DataFrame,
+    min_prediction_idx: int | None = None,
+    batch_size: int = 256,
+) -> pd.DataFrame:
+    """Forecast every window in `df`.
+
+    Returns one row per (window, horizon) with columns
+    Time_Idx, Date (target week), Origin_Date (last week the model could see), Horizon
+    (1 = one week ahead), P10, P50, P90. Quantiles are sorted so P10 <= P50 <= P90."""
+    ds = build_dataset_like_model(model, df, min_prediction_idx)
+    dl = ds.to_dataloader(train=False, batch_size=batch_size, num_workers=0)
+
+    pred = model.predict(
+        dl,
+        mode="quantiles",
+        return_x=True,
+        trainer_kwargs=dict(logger=False, enable_progress_bar=False, enable_model_summary=False),
+    )
+    q = pred.output.detach().cpu().numpy()                     # (n, H, n_quantiles)
+    q = np.sort(q, axis=-1)                                    # fix quantile crossing
+    time_idx = pred.x["decoder_time_idx"].detach().cpu().numpy()   # (n, H)
+    lengths = pred.x["decoder_lengths"].detach().cpu().numpy()     # (n,)
+    enc_lengths = pred.x["encoder_lengths"].detach().cpu().numpy()  # (n,)
+
+    n, horizon = time_idx.shape
+    h = np.tile(np.arange(1, horizon + 1), n)
+    valid = (h <= np.repeat(lengths, horizon))
+    mid = q.shape[-1] // 2
+    out = pd.DataFrame({
+        "Time_Idx": time_idx.reshape(-1),
+        "Horizon": h,
+        "P10": q[..., 0].reshape(-1),
+        "P50": q[..., mid].reshape(-1),
+        "P90": q[..., -1].reshape(-1),
+        "Encoder_Length": np.repeat(enc_lengths, horizon),
+    })[valid]
+
+    # After a data gap pytorch-forecasting builds several windows (encoder lengths
+    # min..max) that forecast the same target week. Keep one forecast per
+    # (target week, horizon): the one with the longest history, as used operationally.
+    out = (out.sort_values("Encoder_Length", ascending=False, kind="stable")
+              .drop_duplicates(["Time_Idx", "Horizon"]))
+
+    # Map Time_Idx -> Date. Steps that fall in a gap (not a row of df) have no actual
+    # week to compare against and are dropped.
+    dates = df[["Time_Idx", "Date"]].drop_duplicates("Time_Idx")
+    out = out.merge(dates, on="Time_Idx", how="inner")
+    out["Date"] = pd.to_datetime(out["Date"])
+    out["Origin_Date"] = out["Date"] - pd.to_timedelta(7 * out["Horizon"], unit="D")
+    return out.sort_values(["Date", "Horizon"]).reset_index(drop=True)
+
+
+def _climatology(obs: pd.DataFrame, half_window: int = CLIMATOLOGY_HALF_WINDOW_WEEKS) -> pd.Series:
+    """Mean observed O2 per ISO week of year, pooled over +-half_window weeks (circular)."""
+    week = obs["Date"].dt.isocalendar().week.astype(int).clip(upper=52).to_numpy()
+    vals = obs[TARGET].to_numpy(float)
+    clim = {}
+    for w in range(1, 53):
+        d = np.abs(week - w)
+        d = np.minimum(d, 52 - d)
+        sel = d <= half_window
+        clim[w] = vals[sel].mean() if sel.any() else np.nan
+    return pd.Series(clim)
+
+
+def attach_truth_and_baselines(
+    forecasts: pd.DataFrame,
+    df: pd.DataFrame,
+    val_start: pd.Timestamp,
+) -> pd.DataFrame:
+    """Add Actual, Observed, Split and the two reference forecasts every model must beat:
+
+    Baseline_persistence  the last REAL O2 measurement at or before Origin_Date
+                          (what you would forecast with no model at all)
+    Baseline_climatology  mean observed O2 for that time of year, training period only
+    """
+    cols = ["Time_Idx", TARGET] + (["O2_observed"] if "O2_observed" in df.columns else [])
+    t = forecasts.merge(df[cols], on="Time_Idx", how="left").rename(columns={TARGET: "Actual"})
+    if "O2_observed" in t.columns:
+        t = t.rename(columns={"O2_observed": "Observed"})
+        obs = df[df["O2_observed"] == 1][["Date", TARGET]]
+    else:
+        t["Observed"] = 1.0
+        obs = df[["Date", TARGET]]
+    obs = obs.assign(Date=pd.to_datetime(obs["Date"])).sort_values("Date")
+
+    val_start = pd.Timestamp(val_start)
+    t["Split"] = np.where(t["Date"] >= val_start, "validation", "training")
+
+    # Persistence: last real measurement visible at the forecast origin
+    t = t.sort_values("Origin_Date")
+    last = pd.merge_asof(
+        t[["Origin_Date"]].reset_index(),
+        obs.rename(columns={"Date": "Obs_Date", TARGET: "Baseline_persistence"}),
+        left_on="Origin_Date", right_on="Obs_Date", direction="backward",
+    ).set_index("index")
+    t["Baseline_persistence"] = last["Baseline_persistence"]
+
+    # Climatology from training-period observations only (no peeking at validation)
+    clim = _climatology(obs[obs["Date"] < val_start])
+    week = t["Date"].dt.isocalendar().week.astype(int).clip(upper=52)
+    t["Baseline_climatology"] = week.map(clim).to_numpy()
+
+    return t.sort_values(["Date", "Horizon"]).reset_index(drop=True)
+
+
+def forecast_from(model, df: pd.DataFrame, origin_date) -> dict | None:
+    """Genuine forecast of the next `max_prediction_length` weeks after `origin_date`,
+    using only rows up to origin_date.
+
+    predict=True decodes the LAST max_prediction_length rows of the data it is given, so
+    placeholder rows for the future weeks are appended first. Their known inputs
+    (month_sin/cos) are computed from the date; unknown inputs and the target are not
+    seen by the decoder and are just copied from the last row."""
+    params = model.dataset_parameters
+    horizon = int(params["max_prediction_length"])
+    ctx = df[df["Date"] <= pd.Timestamp(origin_date)].sort_values("Date")
+    if len(ctx) < int(params.get("min_encoder_length") or 1):
+        return None
+
+    last = ctx.iloc[-1]
+    future = pd.DataFrame([last] * horizon).reset_index(drop=True)
+    steps = np.arange(1, horizon + 1)
+    future["Date"] = pd.Timestamp(last["Date"]) + pd.to_timedelta(7 * steps, unit="D")
+    future["Time_Idx"] = int(last["Time_Idx"]) + steps
+    future["month_sin"] = np.sin(2 * np.pi * future["Date"].dt.month / 12)
+    future["month_cos"] = np.cos(2 * np.pi * future["Date"].dt.month / 12)
+    data = pd.concat([ctx, future], ignore_index=True)
+    data = data.astype({c: ctx[c].dtype for c in ctx.columns if c in data.columns})
+
+    ds = TimeSeriesDataSet.from_parameters(params, data, predict=True, stop_randomization=True)
+    pred = model.predict(
+        ds.to_dataloader(train=False, batch_size=1, num_workers=0),
+        mode="quantiles",
+        trainer_kwargs=dict(logger=False, enable_progress_bar=False, enable_model_summary=False),
+    )
+    q = np.sort(pred.detach().cpu().numpy()[-1], axis=-1)   # (horizon, n_quantiles)
+    return {
+        "dates": pd.DatetimeIndex(future["Date"]),
+        "p10": q[:, 0],
+        "p50": q[:, q.shape[-1] // 2],
+        "p90": q[:, -1],
+        "forecast_from": pd.Timestamp(last["Date"]),
+    }

@@ -1,0 +1,24 @@
+{
+  "generated_at": "2026-11-27T13:58:02.376566",
+  "checkpoint_path": "/content/drive/MyDrive/Geomar_Checkpoints/best_model.ckpt",
+  "num_predictions": 2195,
+  "date_range": {
+    "start": "1957-07-15 00:00:00",
+    "end": "2023-12-04 00:00:00"
+  },
+  "split": {
+    "train_split_ratio": 0.8,
+    "training_rows": 1752,
+    "validation_rows": 443
+  },
+  "gaps": {
+    "threshold_days": 14,
+    "count": 22
+  },
+  "metrics_summary": {
+    "mae": 37.00043394601662,
+    "rmse": 55.56285085307612,
+    "mape": 769579331.7221032,
+    "picp": 0.655125284738041
+  }
+}

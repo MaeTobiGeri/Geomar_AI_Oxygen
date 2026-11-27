@@ -30,7 +30,7 @@ from scipy.stats import pearsonr
 from pytorch_forecasting import TemporalFusionTransformer
 import lightning.pytorch as pl
 
-from src import data_ingestion, pipeline, labeling, features, dataset
+from src import prepare, labeling, dataset
 
 # Suppress warnings
 warnings.filterwarnings('ignore')
@@ -548,40 +548,11 @@ def main():
     print(f"Output directory: {output_dir}")
     print(f"Hypoxia threshold: {args.threshold} µmol/L")
 
-    # Run full pipeline to get data (same as train.py Phases 2-6)
+    # Same data preparation as train.py (src/prepare.py)
     print("\n" + "-"*80)
-    print("Phase 2: Data Ingestion")
+    print("Phases 2-5: Ingestion, weekly resampling, labeling, features")
     print("-"*80)
-    df_combined = data_ingestion.load_and_clean_boknis_data()
-    print(f"Ocean + weather data loaded: {len(df_combined)} rows")
-
-    print("\n" + "-"*80)
-    print("Phase 3: Weekly Resampling & Imputation")
-    print("-"*80)
-    df_weekly = pipeline.prepare_weekly_series(df_combined, use_reanalysis=True)
-    print(f"Weekly series: {len(df_weekly)} rows")
-
-    print("\n" + "-"*80)
-    print("Phase 4: Hypoxia Labeling")
-    print("-"*80)
-    df_25m = labeling.select_target_series(df_weekly)
-    print(f"25m target series: {len(df_25m)} rows")
-
-    print("\n" + "-"*80)
-    print("Phase 5: Feature Engineering")
-    print("-"*80)
-    df_features = features.engineer_features(df_25m, df_weekly)
-    print(f"Engineered features: {len(df_features.columns)} columns")
-
-    # Label hypoxia risk
-    df_labeled = labeling.label_hypoxia_risk(df_features)
-
-    # Drop rows with NaN values (TimeSeriesDataSet requirement)
-    rows_before = len(df_labeled)
-    df_labeled = df_labeled.dropna().reset_index(drop=True)
-    rows_after = len(df_labeled)
-    print(f"Dropped {rows_before - rows_after} rows with NaN values")
-    print(f"Complete rows: {rows_after}")
+    df_labeled = prepare.build_model_frame(use_reanalysis=True)
 
     # Identify hypoxic episodes for event studies
     episodes = labeling.identify_hypoxic_episodes(df_labeled)

@@ -18,15 +18,11 @@ from pathlib import Path
 from datetime import datetime, timedelta
 import torch
 
-from src import data_ingestion, pipeline, labeling, features, dataset, model, visualization
+from src import prepare, labeling, forecast_eval, visualization
 from pytorch_forecasting import TemporalFusionTransformer
 
-# Hypoxia thresholds from SPEC.md §6.1
-THRESHOLDS = {
-    "severe": 30.0,      # µmol/L
-    "hypoxic": 60.0,     # µmol/L
-    "watch": 120.0,      # µmol/L
-}
+# Hypoxia thresholds from SPEC.md §6.1 - same values used for training weights
+THRESHOLDS = dict(labeling.THRESHOLDS)
 
 # Forecast horizon bounds (weeks) - empirically established from Phase 9
 # Conservative: use decoder_length as max reliable horizon
@@ -54,30 +50,12 @@ def load_model_and_data(checkpoint_path: str):
     Returns:
         Tuple of (model, df_features, training_dataset)
     """
-    # Load and prepare data (Phases 2-5)
-    df_combined = data_ingestion.load_and_clean_boknis_data()
-    df_weekly = pipeline.prepare_weekly_series(df_combined, use_reanalysis=True, allow_download=False)
-    df_25m = labeling.select_target_series(df_weekly)
-    df_features = features.engineer_features(df_25m, df_weekly)
-    df_labeled = labeling.label_hypoxia_risk(df_features)
+    # Same data preparation as training (src/prepare.py)
+    df_labeled = prepare.build_model_frame(use_reanalysis=True, allow_download=False, verbose=False)
 
-    # Drop NaN rows
-    df_labeled = df_labeled.dropna().reset_index(drop=True)
-
-    # Create dataset for prediction (Phase 6)
-    # Use all data for context
-    training_dataset = dataset.create_training_dataset(
-        df_labeled,
-        encoder_length=8,
-        decoder_length=4,
-    )
-
-    # Load model
-    tft_model = TemporalFusionTransformer.load_from_checkpoint(
-        checkpoint_path,
-        strict=False
-    )
-    tft_model.eval()
+    # Features, encoders and scalers come from the checkpoint itself
+    tft_model = forecast_eval.load_model(checkpoint_path)
+    training_dataset = None  # kept in the return tuple for compatibility
 
     return tft_model, df_labeled, training_dataset
 
@@ -101,163 +79,22 @@ def make_prediction(
     Returns:
         Dictionary with forecast dates, P10/P50/P90 predictions
     """
-    # Find the row for this date
-    date_mask = df['Date'] <= forecast_date
-    if date_mask.sum() < 8:  # Need at least encoder_length history
+    # Genuine forecast of the weeks AFTER forecast_date. (The previous version decoded
+    # the last 4 weeks of the context and relabeled them as the next 4 weeks.)
+    result = forecast_eval.forecast_from(model, df, forecast_date)
+    if result is None:
         return None
 
-    # Get the most recent data up to forecast_date
-    df_context = df[date_mask].copy()
-
-    # Create prediction dataset using from_dataset() method
-    # This ensures the new dataset uses the same parameters as training
-    pred_dataset = training_dataset.__class__.from_dataset(
-        training_dataset,
-        df_context,
-        predict=True,
-        stop_randomization=True
-    )
-
-    # Get predictions
-    with torch.no_grad():
-        raw_predictions = model.predict(
-            pred_dataset,
-            mode="raw",
-            return_x=False
-        )
-
-    # Extract quantile predictions from Output object
-    # raw_predictions.prediction is a tensor with shape [batch, time, quantiles]
-    if hasattr(raw_predictions, 'prediction'):
-        predictions = raw_predictions.prediction
-    else:
-        # Fallback: try to access as dict or direct tensor
-        predictions = raw_predictions if torch.is_tensor(raw_predictions) else raw_predictions['prediction']
-
-    # Convert to numpy and extract quantiles
-    # Shape: [n_samples, decoder_length, n_quantiles] where n_quantiles=3 (P10, P50, P90)
-    predictions_np = predictions.cpu().numpy()
-
-    # The model can only predict decoder_length steps (typically 4 weeks)
-    # Limit horizon to what the model can actually predict
-    max_decoder_length = predictions_np.shape[1]
-    actual_horizon = min(horizon_weeks, max_decoder_length)
-
-    if predictions_np.shape[-1] >= 3:  # Has quantiles
-        p10 = predictions_np[-1, :actual_horizon, 0]
-        p50 = predictions_np[-1, :actual_horizon, 1]
-        p90 = predictions_np[-1, :actual_horizon, 2]
-    else:
-        # Single point prediction, use as median
-        p50 = predictions_np[-1, :actual_horizon]
-        p10 = p50.copy()
-        p90 = p50.copy()
-
-    # Generate forecast dates (weekly) - only for what we actually predicted
-    forecast_dates = pd.date_range(
-        start=forecast_date + timedelta(weeks=1),
-        periods=actual_horizon,
-        freq='W'
-    )
-
+    actual_horizon = min(horizon_weeks, len(result["dates"]))
     return {
-        'dates': forecast_dates,
-        'p10': p10,
-        'p50': p50,
-        'p90': p90,
-        'forecast_from': forecast_date,
+        'dates': result["dates"][:actual_horizon],
+        'p10': result["p10"][:actual_horizon],
+        'p50': result["p50"][:actual_horizon],
+        'p90': result["p90"][:actual_horizon],
+        'forecast_from': result["forecast_from"],
         'requested_horizon': horizon_weeks,
         'actual_horizon': actual_horizon
     }
-
-
-def generate_full_dataset_predictions(
-    model: TemporalFusionTransformer,
-    df: pd.DataFrame,
-    training_dataset,
-    encoder_length: int = 8
-):
-    """Generate predictions for the entire dataset (walk-forward prediction).
-
-    Similar to Figure 4 in reference paper: overlay predicted vs actual values
-    across the full time series.
-
-    Args:
-        model: Trained TFT model
-        df: Full dataframe with features
-        training_dataset: TimeSeriesDataSet for prediction
-        encoder_length: Length of encoder sequence
-
-    Returns:
-        DataFrame with dates, actual values, and predictions (P10, P50, P90)
-    """
-    predictions_list = []
-
-    # Walk through dataset, making predictions
-    print("Generating full dataset predictions...")
-
-    # We can only start predictions after we have enough history
-    start_idx = encoder_length
-
-    for i in range(start_idx, len(df)):
-        # Get data up to current point
-        df_context = df.iloc[:i+1].copy()
-
-        # Create prediction dataset
-        try:
-            pred_dataset = training_dataset.__class__.from_dataset(
-                training_dataset,
-                df_context,
-                predict=True,
-                stop_randomization=True
-            )
-
-            # Get prediction for next step only (decoder_length=1)
-            with torch.no_grad():
-                raw_predictions = model.predict(
-                    pred_dataset,
-                    mode="raw",
-                    return_x=False
-                )
-
-            # Extract predictions
-            if hasattr(raw_predictions, 'prediction'):
-                predictions = raw_predictions.prediction
-            else:
-                predictions = raw_predictions if torch.is_tensor(raw_predictions) else raw_predictions['prediction']
-
-            predictions_np = predictions.cpu().numpy()
-
-            # Get the first prediction step for this sample
-            if len(predictions_np) > 0:
-                last_pred = predictions_np[-1, 0, :]  # Last sample, first time step, all quantiles
-
-                if len(last_pred) >= 3:
-                    p10, p50, p90 = last_pred[0], last_pred[1], last_pred[2]
-                else:
-                    p10 = p50 = p90 = last_pred[0] if len(last_pred) > 0 else np.nan
-
-                predictions_list.append({
-                    'Date': df.iloc[i]['Date'],
-                    'Actual': df.iloc[i]['O2_umol_L'],
-                    'P10': p10,
-                    'P50': p50,
-                    'P90': p90
-                })
-
-        except Exception as e:
-            # Skip if prediction fails
-            continue
-
-        if (i - start_idx) % 50 == 0:
-            print(f"  Progress: {i - start_idx}/{len(df) - start_idx} predictions")
-
-    # Convert to DataFrame
-    results_df = pd.DataFrame(predictions_list)
-
-    print(f"Generated {len(results_df)} predictions")
-
-    return results_df
 
 
 def compute_hypoxia_risk(p10: np.ndarray, p50: np.ndarray, p90: np.ndarray, threshold: float = 60.0):

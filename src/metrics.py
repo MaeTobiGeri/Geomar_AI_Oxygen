@@ -12,15 +12,20 @@ Based on BUILD_PLAN.md Phase 9 and reference model comparison.
 import numpy as np
 import pandas as pd
 from typing import Dict, List, Optional, Tuple
-from sklearn.metrics import mean_absolute_error, mean_squared_error
+from sklearn.metrics import mean_squared_error
 
 
-# Hypoxia thresholds from labeling.py
-THRESHOLDS = {
-    "tier_1": 62.5,   # Severe hypoxia
-    "tier_2": 93.75,  # Moderate hypoxia
-    "tier_3": 125.0,  # Mild hypoxia
+# Tier boundaries come from labeling.THRESHOLDS so evaluation tiers match the tiers used
+# for the loss weights (previously 62.5/93.75/125 here vs 30/60/80 in labeling).
+from src.labeling import THRESHOLDS as _LABEL_THRESHOLDS
+
+TIER_BOUNDS = {
+    "severe (<30)": (-np.inf, _LABEL_THRESHOLDS["severe"]),
+    "hypoxic (30-60)": (_LABEL_THRESHOLDS["severe"], _LABEL_THRESHOLDS["hypoxic"]),
+    "watch (60-80)": (_LABEL_THRESHOLDS["hypoxic"], _LABEL_THRESHOLDS["watch"]),
+    "normoxic (>=80)": (_LABEL_THRESHOLDS["watch"], np.inf),
 }
+HYPOXIA_THRESHOLD = _LABEL_THRESHOLDS["hypoxic"]
 
 
 def calculate_picp(
@@ -140,7 +145,7 @@ def calculate_standard_metrics(
     y_true: np.ndarray,
     y_pred: np.ndarray
 ) -> Dict[str, float]:
-    """Calculate standard regression metrics (MAE, MSE, RMSE, MAPE).
+    """Calculate standard regression metrics (MAE, MSE, RMSE, sMAPE, bias).
 
     Args:
         y_true: True values
@@ -159,25 +164,27 @@ def calculate_standard_metrics(
             'mae': np.nan,
             'mse': np.nan,
             'rmse': np.nan,
-            'mape': np.nan,
+            'smape': np.nan,
+            'bias': np.nan,
             'n_samples': 0
         }
 
-    # Calculate metrics
-    mae = mean_absolute_error(y_true, y_pred)
-    mse = mean_squared_error(y_true, y_pred)
-    rmse = np.sqrt(mse)
+    err = y_pred - y_true
+    mae = float(np.mean(np.abs(err)))
+    mse = float(np.mean(err ** 2))
+    rmse = float(np.sqrt(mse))
 
-    # MAPE (avoid division by zero)
-    epsilon = 1e-8
-    mape = np.mean(np.abs((y_true - y_pred) / (y_true + epsilon))) * 100
+    # sMAPE instead of MAPE: O2 regularly hits 0 at 25 m, which made MAPE explode (~1e8 %).
+    denom = np.abs(y_true) + np.abs(y_pred)
+    smape = float(np.mean(np.where(denom > 0, 2 * np.abs(err) / np.where(denom > 0, denom, 1), 0.0)) * 100)
 
     return {
         'mae': mae,
         'mse': mse,
         'rmse': rmse,
-        'mape': mape,
-        'n_samples': len(y_true)
+        'smape': smape,
+        'bias': float(np.mean(y_true - y_pred)),  # >0: model predicts too LOW
+        'n_samples': int(len(y_true))
     }
 
 
@@ -202,13 +209,7 @@ def stratified_metrics_by_tier(
     """
     results = {}
 
-    # Define tiers
-    tiers = {
-        'severe_hypoxia': y_true < THRESHOLDS['tier_1'],
-        'moderate_hypoxia': (y_true >= THRESHOLDS['tier_1']) & (y_true < THRESHOLDS['tier_2']),
-        'mild_hypoxia': (y_true >= THRESHOLDS['tier_2']) & (y_true < THRESHOLDS['tier_3']),
-        'normoxic': y_true >= THRESHOLDS['tier_3']
-    }
+    tiers = {name: (y_true >= lo) & (y_true < hi) for name, (lo, hi) in TIER_BOUNDS.items()}
 
     for tier_name, tier_mask in tiers.items():
         if tier_mask.sum() == 0:
@@ -306,7 +307,8 @@ def print_evaluation_report(results: Dict):
     print("\nStandard Metrics (on P50 predictions):")
     print(f"  MAE:         {std_metrics['mae']:.2f} µmol/L")
     print(f"  RMSE:        {std_metrics['rmse']:.2f} µmol/L")
-    print(f"  MAPE:        {std_metrics['mape']:.2f}%")
+    print(f"  sMAPE:       {std_metrics['smape']:.2f}%")
+    print(f"  Bias:        {std_metrics['bias']:+.2f} µmol/L (actual - P50)")
     print(f"  N samples:   {std_metrics['n_samples']}")
 
     # Uncertainty metrics
@@ -379,3 +381,125 @@ def calculate_prediction_skill(
     skill = 1 - (mse_model / mse_baseline)
 
     return skill
+
+
+# ---------------------------------------------------------------------------
+# Forecast-table evaluation (src/forecast_eval.py output)
+# ---------------------------------------------------------------------------
+
+def detection_scores(y_true: np.ndarray, alarm: np.ndarray, threshold: float = HYPOXIA_THRESHOLD) -> Dict:
+    """Precision / recall / F1 of a boolean hypoxia alarm against y_true < threshold."""
+    event = y_true < threshold
+    tp = int((event & alarm).sum())
+    fp = int((~event & alarm).sum())
+    fn = int((event & ~alarm).sum())
+    precision = tp / (tp + fp) if tp + fp else np.nan
+    recall = tp / (tp + fn) if tp + fn else np.nan
+    f1 = (2 * precision * recall / (precision + recall)
+          if tp and not np.isnan(precision + recall) else 0.0)
+    return {"precision": precision, "recall": recall, "f1": f1,
+            "n_events": int(event.sum()), "n_alarms": int(alarm.sum())}
+
+
+def choose_alarm_threshold(y_true: np.ndarray, p50: np.ndarray,
+                           candidates: np.ndarray = None,
+                           threshold: float = HYPOXIA_THRESHOLD) -> float:
+    """Alarm cut-off t for the rule "alarm if P50 < t" that maximises F1 on the given data.
+    Choose it on TRAINING data and only then apply it to validation."""
+    if candidates is None:
+        candidates = np.arange(20.0, 121.0, 2.5)
+    best_t, best_f1 = threshold, -1.0
+    for t in candidates:
+        f1 = detection_scores(y_true, p50 < t, threshold)["f1"]
+        if f1 > best_f1:
+            best_t, best_f1 = float(t), f1
+    return best_t
+
+
+def _block(t: pd.DataFrame, alarm_t: Optional[float]) -> Dict:
+    """Metrics for one subset of the forecast table (rows = real observations only)."""
+    y = t["Actual"].to_numpy(float)
+    p10, p50, p90 = (t[c].to_numpy(float) for c in ("P10", "P50", "P90"))
+    out = {
+        "n": int(len(t)),
+        "model": calculate_standard_metrics(y, p50),
+        "picp_p10_p90": float(calculate_picp(y, p10, p90)) if len(t) else np.nan,
+        "mpiw": float(np.mean(p90 - p10)) if len(t) else np.nan,
+        "baselines": {},
+        "stratified": stratified_metrics_by_tier(y, p50, p10, p90),
+        "hypoxia_detection": {
+            "P50<60": detection_scores(y, p50 < HYPOXIA_THRESHOLD),
+            "P10<60": detection_scores(y, p10 < HYPOXIA_THRESHOLD),
+        },
+    }
+    if alarm_t is not None:
+        out["hypoxia_detection"][f"P50<{alarm_t:g} (tuned on training)"] = detection_scores(y, p50 < alarm_t)
+    for name in ("persistence", "climatology"):
+        col = f"Baseline_{name}"
+        if col in t.columns:
+            ok = t[col].notna().to_numpy()
+            out["baselines"][name] = calculate_standard_metrics(y[ok], t[col].to_numpy(float)[ok])
+            out["baselines"][name]["model_mae_same_rows"] = (
+                float(np.mean(np.abs(y[ok] - p50[ok]))) if ok.any() else np.nan)
+    pers = out["baselines"].get("persistence")
+    if pers and pers["n_samples"] and pers["mae"] > 0:
+        # >0: model beats "repeat the last real measurement"; <0: it does not.
+        out["skill_vs_persistence_mae"] = 1 - pers["model_mae_same_rows"] / pers["mae"]
+    return out
+
+
+def evaluate_forecast_table(table: pd.DataFrame, observed_only: bool = True) -> Dict:
+    """Evaluate the long forecast table from forecast_eval.attach_truth_and_baselines().
+
+    Scores only weeks with a real O2 measurement (Observed == 1) by default: interpolated
+    targets are partly built from the future measurement and flatter every model.
+
+    Returns {"scope", "alarm_threshold", "overall": {split: block},
+             "by_horizon": {split: {"1": block, ...}}}."""
+    t = table.dropna(subset=["Actual", "P50"])
+    if observed_only and "Observed" in t.columns:
+        t = t[t["Observed"] == 1]
+
+    train = t[t["Split"] == "training"]
+    alarm_t = (choose_alarm_threshold(train["Actual"].to_numpy(float), train["P50"].to_numpy(float))
+               if len(train) else None)
+
+    result = {
+        "scope": "real O2 observations only" if observed_only else "all weeks (incl. imputed)",
+        "alarm_threshold": {"rule": "alarm if P50 < t", "t": alarm_t,
+                            "chosen_on": "training split, all horizons (max F1)"},
+        "overall": {},
+        "by_horizon": {},
+    }
+    for split, s in t.groupby("Split"):
+        result["overall"][split] = _block(s, alarm_t)
+        result["by_horizon"][split] = {str(int(h)): _block(g, alarm_t)
+                                       for h, g in s.groupby("Horizon")}
+    return result
+
+
+def print_forecast_report(result: Dict) -> None:
+    """Compact console table: model vs baselines per split and horizon."""
+    print("\n" + "=" * 80)
+    print(f"FORECAST EVALUATION ({result['scope']})")
+    print("=" * 80)
+    hdr = f"  {'split':<11}{'h':>3}{'n':>6}{'MAE':>8}{'RMSE':>8}{'bias':>8}{'PICP':>7}{'persist':>9}{'clim':>8}{'skill':>7}{'recall':>8}{'prec':>7}"
+    print(hdr)
+    print("  " + "-" * (len(hdr) - 2))
+    for split in result["overall"]:
+        rows = list(result["by_horizon"][split].items()) + [("all", result["overall"][split])]
+        for h, b in rows:
+            m, base = b["model"], b["baselines"]
+            det = b["hypoxia_detection"]["P50<60"]
+            print(f"  {split:<11}{h:>3}{b['n']:>6}{m['mae']:>8.1f}{m['rmse']:>8.1f}{m['bias']:>+8.1f}"
+                  f"{b['picp_p10_p90']:>7.2f}"
+                  f"{base.get('persistence', {}).get('mae', np.nan):>9.1f}"
+                  f"{base.get('climatology', {}).get('mae', np.nan):>8.1f}"
+                  f"{b.get('skill_vs_persistence_mae', np.nan):>+7.2f}"
+                  f"{det['recall']:>8.2f}{det['precision']:>7.2f}")
+    a = result["alarm_threshold"]
+    print(f"\n  persist = repeat last REAL measurement before the forecast origin; "
+          f"clim = training-period seasonal mean (±3 weeks)")
+    print(f"  skill = 1 - MAE_model / MAE_persistence (>0 means the model beats persistence)")
+    print(f"  recall/prec: hypoxia (<60) alarm when P50 < 60. Tuned alarm: {a['rule']} with t = {a['t']}")
+    print("=" * 80)

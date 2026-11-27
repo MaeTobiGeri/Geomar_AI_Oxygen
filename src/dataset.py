@@ -5,6 +5,7 @@ from pytorch_forecasting.data import GroupNormalizer
 import torch
 
 from src.labeling import identify_hypoxic_episodes, THRESHOLDS
+from src.features import MODEL_KNOWN_REALS, MODEL_UNKNOWN_REALS
 
 
 DEFAULT_ENCODER_LENGTH = 8  
@@ -37,29 +38,11 @@ def create_training_dataset(
         group_ids = ["Depth_m"]
 
     if time_varying_known_reals is None:
-        time_varying_known_reals = ["month_sin", "month_cos"]
+        time_varying_known_reals = list(MODEL_KNOWN_REALS)
 
     if time_varying_unknown_reals is None:
-        time_varying_unknown_reals = [
-            # Core physical measurements at 25m
-            "Temp_C", "Salinity", "NO3", "NO2", "PO4", "Silicate",
-            # Temporal features from data ingestion
-            "Season_sin", "Season_cos", "Years_since_start", "Days_since_prev", "Segment_ID",
-            # Surface readings (1m depth)
-            "Surface_Temp_C", "Surface_O2_umol_L",
-            # Vertical gradients (stratification proxies)
-            "Vertical_Temp_Grad", "Vertical_O2_Grad",
-            # Depth 1 lagged features (2-week lag)
-            "Depth1_Chl_a_lag2W", "Depth1_Nitrat_lag2W", "Depth1_Phosphat_lag2W", "Depth1_Temp_lag2W",
-        ]
-
-        if "O2_Derivative_1W" in df.columns:
-            time_varying_unknown_reals.append("O2_Derivative_1W")
-
         # Filter to only columns actually present in df
-        time_varying_unknown_reals = [
-            col for col in time_varying_unknown_reals if col in df.columns
-        ]
+        time_varying_unknown_reals = [col for col in MODEL_UNKNOWN_REALS if col in df.columns]
 
     if static_categoricals is None:
         static_categoricals = []

@@ -24,10 +24,27 @@ IMPUTED_COLUMNS = [c for c in NUMERIC_COLUMNS if c != "Depth_m"]
 
 INTERPOLATION_LIMIT_WEEKS = 8
 
+# Target provenance flags (per depth, per week), recorded BEFORE any imputation:
+#   O2_observed    1.0 = a real O2 measurement fell in this week, 0.0 = imputed
+#   O2_edge_filled 1.0 = week lies before the first / after the last O2 measurement of
+#                  this depth, i.e. the value was copied from the series edge (fabricated)
+# Interpolated and reanalysis-filled weeks have O2_observed == 0. They may still serve as
+# model INPUTS, but must not be scored as targets (see labeling.FILLED_TARGET_WEIGHT).
+TARGET_FLAG_COLUMNS = ["O2_observed", "O2_edge_filled"]
+
 
 def _resample_one_depth(depth_df: pd.DataFrame, weekly_dates: pd.DatetimeIndex, depth: float) -> pd.DataFrame:
     resampled = depth_df.resample("W-MON").mean().reindex(weekly_dates)
     resampled["Depth_m"] = depth
+
+    observed = resampled["O2_umol_L"].notna()
+    resampled["O2_observed"] = observed.astype(float)
+    if observed.any():
+        first, last = observed.idxmax(), observed[::-1].idxmax()
+        edge = (resampled.index < first) | (resampled.index > last)
+    else:
+        edge = np.ones(len(resampled), dtype=bool)
+    resampled["O2_edge_filled"] = edge.astype(float)
 
     # Interpolate only genuine short gaps (<= the limit, strictly between two real
     # observations); a longer interior gap is left as NaN rather than fabricated

@@ -177,3 +177,23 @@ def test_include_o2_derivative_flag():
 
     # Restore original flag
     features.INCLUDE_O2_DERIVATIVE = original_flag
+
+
+def test_add_last_observation_is_causal():
+    """O2_last_obs only carries REAL measurements forward (never interpolated or future values)."""
+    df = pd.DataFrame({
+        "Date": pd.date_range("2020-01-06", periods=5, freq="W-MON"),
+        "O2_umol_L": [100.0, 110.0, 120.0, 130.0, 200.0],   # weeks 1-3 interpolated
+        "O2_observed": [1.0, 0.0, 0.0, 0.0, 1.0],
+    })
+
+    result = features.add_last_observation(df)
+
+    assert result["O2_last_obs"].tolist() == [100.0, 100.0, 100.0, 100.0, 200.0]
+    assert result["Weeks_since_O2_obs"].tolist() == [0.0, 1.0, 2.0, 3.0, 0.0]
+
+
+def test_model_inputs_exclude_extrapolating_columns():
+    assert "Years_since_start" not in features.MODEL_UNKNOWN_REALS
+    assert "Segment_ID" not in features.MODEL_UNKNOWN_REALS
+    assert not any(c.endswith("_source") for c in features.MODEL_UNKNOWN_REALS)

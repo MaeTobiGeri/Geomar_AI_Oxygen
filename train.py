@@ -7,7 +7,7 @@ from datetime import datetime
 import lightning.pytorch as pl
 import torch
 
-from src import data_ingestion, pipeline, labeling, features, dataset, model
+from src import prepare, labeling, dataset, model, metrics, forecast_eval
 
 # Register safe globals for checkpoint loading (PyTorch 2.6+ weights_only security)
 # pytorch-forecasting and related libraries use custom classes that need to be allowlisted
@@ -97,12 +97,14 @@ def main():
                         help="Gradient clipping value (default: 0.1)")
 
     # Dataset parameters
-    parser.add_argument("--encoder-length", type=int, default=DEFAULT_CONFIG["encoder_length"],
-                        help="Encoder (lookback) length in weeks")
-    parser.add_argument("--decoder-length", type=int, default=DEFAULT_CONFIG["decoder_length"],
-                        help="Decoder (forecast) length in weeks")
-    parser.add_argument("--batch-size", type=int, default=DEFAULT_CONFIG["batch_size"],
-                        help="Training batch size")
+    # default=None so values from --load-hyperparameters can fill them; explicit CLI
+    # values still win. Fallbacks come from DEFAULT_CONFIG.
+    parser.add_argument("--encoder-length", type=int, default=None,
+                        help=f"Encoder (lookback) length in weeks (default: {DEFAULT_CONFIG['encoder_length']})")
+    parser.add_argument("--decoder-length", type=int, default=None,
+                        help=f"Decoder (forecast) length in weeks (default: {DEFAULT_CONFIG['decoder_length']})")
+    parser.add_argument("--batch-size", type=int, default=None,
+                        help=f"Training batch size (default: {DEFAULT_CONFIG['batch_size']})")
 
     # Training parameters
     parser.add_argument("--max-epochs", type=int, default=DEFAULT_CONFIG["max_epochs"],
@@ -124,6 +126,11 @@ def main():
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--no-reanalysis", action="store_true",
                         help="Disable Copernicus reanalysis gap-filling")
+    parser.add_argument("--start-date", type=str, default=prepare.MODEL_START_DATE,
+                        help="Drop rows before this date")
+    parser.add_argument("--filled-target-weight", type=float, default=None,
+                        help="Loss weight multiplier for interpolated/reanalysis O2 targets "
+                             f"(default: {labeling.FILLED_TARGET_WEIGHT})")
     parser.add_argument("--num-workers", type=int, default=0, help="DataLoader workers")
 
     args = parser.parse_args()
@@ -142,10 +149,17 @@ def main():
             tuned_config = json.load(f)
             tuned_hyperparameters = tuned_config["hyperparameters"]
 
+        # Tuned values fill every argument the user did not set explicitly on the CLI
+        # (previously encoder_length/decoder_length/batch_size were silently ignored
+        # because their CLI defaults were not None).
         for key, value in tuned_hyperparameters.items():
-            arg_name = key.replace("_", "-")
-            if not hasattr(args, key) or getattr(args, key.replace("-", "_")) is None:
+            if getattr(args, key, None) is None:
                 setattr(args, key, value)
+                print(f"  {key} = {value} (tuned)")
+
+    for key in ("encoder_length", "decoder_length", "batch_size"):
+        if getattr(args, key) is None:
+            setattr(args, key, DEFAULT_CONFIG[key])
 
     hyperparameters = {}
     for key in ["hidden_size", "attention_head_size", "dropout", "hidden_continuous_size",
@@ -175,57 +189,26 @@ def main():
     print(f"  Early stopping patience: {args.patience}")
     print(f"  Checkpoint path: {args.checkpoint_path}")
     print("\n" + "-"*80)
-    print("Phase 2: Data Ingestion")
+    print("Phases 2-5: Ingestion, weekly resampling, labeling, features")
     print("-"*80)
-    df_combined = data_ingestion.load_and_clean_boknis_data()
-    print(f"Ocean + weather data loaded and merged: {len(df_combined)} rows")
-    print(f"  Date range: {df_combined['Date'].min()} to {df_combined['Date'].max()}")
-
-    print("\n" + "-"*80)
-    print("Phase 3: Weekly Resampling & Imputation")
-    print("-"*80)
-    df_weekly = pipeline.prepare_weekly_series(df_combined, use_reanalysis=not args.no_reanalysis)
-    print(f"Weekly series: {len(df_weekly)} rows")
-
-    print("\n" + "-"*80)
-    print("Phase 4: Hypoxia Labeling & Sample Weighting")
-    print("-"*80)
-    df_25m = labeling.select_target_series(df_weekly)
-    print(f"25m target series: {len(df_25m)} rows")
-
-    print("\n" + "-"*80)
-    print("Phase 5: Feature Engineering")
-    print("-"*80)
-    df_features = features.engineer_features(df_25m, df_weekly)
-    print(f"Engineered features: {len(df_features.columns)} columns")
-
-    # Exclude non-feature columns (Date, Depth_m, Time_Idx, target, weights, labels)
-    # Note: month_sin/month_cos are used as time_varying_known_reals in dataset.py
-    feature_cols = [col for col in df_features.columns
-                    if col not in ["Date", "Depth_m", "Time_Idx", "O2_umol_L", "sample_weight",
-                                   "oxygen_deficit", "month_sin", "month_cos"]]
-    print(f"Feature columns ({len(feature_cols)}): {', '.join(sorted(feature_cols))}")
-
-    # Label hypoxia risk
-    df_labeled = labeling.label_hypoxia_risk(df_features)
-
-    # Drop rows with NaN values (from gaps wider than interpolation limit)
-    # This is necessary because TimeSeriesDataSet doesn't accept NaN values
-    rows_before = len(df_labeled)
-    df_labeled = df_labeled.dropna().reset_index(drop=True)
-    rows_after = len(df_labeled)
-    rows_dropped = rows_before - rows_after
-    print(f"\nDropped {rows_dropped} rows with NaN values ({rows_dropped/rows_before*100:.1f}%)")
-    print(f"Complete rows remaining: {rows_after}")
+    df_labeled = prepare.build_model_frame(
+        use_reanalysis=not args.no_reanalysis,
+        start_date=args.start_date,
+        filled_target_weight=args.filled_target_weight,
+    )
 
     # Print weight statistics
+    filled_w = (args.filled_target_weight if args.filled_target_weight is not None
+                else labeling.FILLED_TARGET_WEIGHT)
     weight_config = {
         "thresholds": labeling.THRESHOLDS,
         "tier_weights": labeling.TIER_WEIGHTS,
+        "filled_target_weight": filled_w,
     }
     print(f"\nWeight configuration:")
     print(f"  Thresholds: {labeling.THRESHOLDS}")
     print(f"  Tier weights: {labeling.TIER_WEIGHTS}")
+    print(f"  Filled (interpolated/reanalysis) target weight: {filled_w}")
 
     # Phase 6: Dataset construction
     print("\n" + "-"*80)
@@ -265,6 +248,11 @@ def main():
     print("Phase 7: Model Training")
     print("-"*80)
 
+    # Features the model ACTUALLY uses (previously the metadata listed every dataframe
+    # column, e.g. the *_source flags, which were never model inputs)
+    feature_cols = list(training_dataset.reals) + list(training_dataset.categoricals)
+    print(f"Model inputs ({len(feature_cols)}): {', '.join(feature_cols)}")
+
     # Create model
     tft = model.create_tft_model(training_dataset, hyperparameters=hyperparameters)
     print(f"Model created: {tft.__class__.__name__}")
@@ -297,6 +285,12 @@ def main():
         "encoder_length": args.encoder_length,
         "decoder_length": args.decoder_length,
         "batch_size": args.batch_size,
+        "start_date": args.start_date,
+        "use_reanalysis": not args.no_reanalysis,
+        "scored_observations": {
+            name: int(part["O2_observed"].sum()) if "O2_observed" in part else len(part)
+            for name, part in (("train", train_df), ("val", val_df))
+        },
     }
 
     save_training_metadata(
@@ -318,28 +312,41 @@ def main():
     print(f"Best model checkpoint: {args.checkpoint_path}/best_model.ckpt")
     print(f"Training metadata: {args.checkpoint_path}/training_metadata.json")
 
-    # Validate on best checkpoint
-    print("\nValidating best checkpoint...")
+    # Honest evaluation of the best checkpoint: forecasts mapped to the week they predict,
+    # scored on real O2 observations only, next to the persistence/climatology baselines.
+    # (Lightning's val_MAE/val_RMSE are averaged per batch over ALL weeks incl. imputed
+    # ones and are not comparable to these numbers.)
+    print("\nEvaluating best checkpoint (real observations only)...")
     best_model_path = Path(args.checkpoint_path) / "best_model.ckpt"
+    best = tft
     if best_model_path.exists():
         try:
-            # Use weights_only=False since we trust our own checkpoints
-            val_results = trainer.validate(
-                ckpt_path=str(best_model_path),
-                dataloaders=val_dl,
-                weights_only=False
-            )
-            print(f"Best validation loss: {val_results[0]['val_loss']:.4f}")
-        except RuntimeError as e:
-            if "size mismatch" in str(e) or "Missing key" in str(e):
-                print("Warning: Checkpoint architecture mismatch (different hyperparameters).")
-                print("Skipping validation. Delete old checkpoint and retrain for full validation.")
-            else:
-                raise
-    else:
-        print("Warning: Best checkpoint not found, using last checkpoint")
-        val_results = trainer.validate(tft, dataloaders=val_dl)
-        print(f"Final validation loss: {val_results[0]['val_loss']:.4f}")
+            best = forecast_eval.load_model(str(best_model_path))
+        except Exception as e:  # e.g. stale checkpoint with another architecture
+            print(f"Warning: could not load {best_model_path} ({e}); evaluating the in-memory model.")
+    forecasts = forecast_eval.predict_windows(best, df_labeled)
+    table = forecast_eval.attach_truth_and_baselines(forecasts, df_labeled, val_df["Date"].min())
+    results = metrics.evaluate_forecast_table(table)
+    metrics.print_forecast_report(results)
+
+    if "validation" in results["overall"]:
+        v = results["overall"]["validation"]
+        dataset_info["validation_result"] = {
+            "mae": v["model"]["mae"],
+            "rmse": v["model"]["rmse"],
+            "bias": v["model"]["bias"],
+            "picp_p10_p90": v["picp_p10_p90"],
+            "persistence_mae": v["baselines"].get("persistence", {}).get("mae"),
+            "climatology_mae": v["baselines"].get("climatology", {}).get("mae"),
+            "n_scored": v["n"],
+        }
+        save_training_metadata(
+            checkpoint_path=args.checkpoint_path,
+            hyperparameters=hyperparameters,
+            features_used=feature_cols,
+            weight_config=weight_config,
+            dataset_info=dataset_info,
+        )
 
     print("\nTraining pipeline complete!")
 

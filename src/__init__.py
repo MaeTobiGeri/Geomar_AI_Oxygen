@@ -2,6 +2,7 @@
 from . import (
     data_ingestion,
     pipeline,
+    prepare,
     labeling,
     features,
     dataset,
@@ -15,6 +16,7 @@ from . import (
 __all__ = [
     "data_ingestion",
     "pipeline",
+    "prepare",
     "labeling",
     "features",
     "dataset",

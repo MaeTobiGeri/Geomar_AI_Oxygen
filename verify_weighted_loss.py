@@ -18,7 +18,7 @@ import numpy as np
 import lightning.pytorch as pl
 from pathlib import Path
 
-from src import data_ingestion, pipeline, labeling, features, dataset, model
+from src import prepare, labeling, dataset, model
 
 
 def create_extreme_weighted_dataset(df: pd.DataFrame) -> pd.DataFrame:
@@ -140,22 +140,7 @@ def main():
 
     # Load data (Phases 2-5)
     print("\nLoading data...")
-    df_combined = data_ingestion.load_and_clean_boknis_data()
-
-    # Weekly resampling
-    df_weekly = pipeline.prepare_weekly_series(df_combined, use_reanalysis=True)
-
-    # Select 25m target series
-    df_25m = labeling.select_target_series(df_weekly)
-
-    # Feature engineering
-    df_features = features.engineer_features(df_25m, df_weekly)
-
-    # Labeling
-    df_labeled = labeling.label_hypoxia_risk(df_features)
-
-    # Drop rows with NaN values (TimeSeriesDataSet requirement)
-    df_labeled = df_labeled.dropna().reset_index(drop=True)
+    df_labeled = prepare.build_model_frame(use_reanalysis=True)
 
     print(f"Total samples: {len(df_labeled)}")
     print(f"Hypoxic samples: {(df_labeled['O2_umol_L'] < labeling.THRESHOLDS['hypoxic']).sum()}")

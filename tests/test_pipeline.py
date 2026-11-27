@@ -68,3 +68,12 @@ def test_time_idx_and_month_encoding():
     first_month = result["Date"].iloc[0].month
     assert result["month_sin"].iloc[0] == pytest.approx(np.sin(2 * np.pi * first_month / 12))
     assert result["month_cos"].iloc[0] == pytest.approx(np.cos(2 * np.pi * first_month / 12))
+
+
+def test_target_provenance_flags():
+    # leading NaN (edge), obs, 2-week interior gap (interpolated), obs, trailing NaN (edge)
+    o2 = [np.nan, 10.0, np.nan, np.nan, 20.0, np.nan]
+    result = prepare_weekly_series(_single_depth_frame(o2))
+
+    assert result["O2_observed"].tolist() == [0.0, 1.0, 0.0, 0.0, 1.0, 0.0]
+    assert result["O2_edge_filled"].tolist() == [1.0, 0.0, 0.0, 0.0, 0.0, 1.0]

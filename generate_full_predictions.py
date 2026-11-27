@@ -1,8 +1,16 @@
-"""Generate full dataset predictions for visualization.
+"""Generate full dataset predictions for visualization and honest evaluation.
 
-Creates a comprehensive prediction vs actual overlay plot similar to Figure 4
-in the reference paper. This is a standalone script that saves results for
-later visualization in the dashboard.
+Every forecast window is predicted in one batched call (src/forecast_eval.py), for all
+horizons (1-4 weeks ahead), with each forecast stored under the week it actually
+predicts. Metrics are computed on REAL O2 observations only and always reported next
+to two baselines (last real measurement, seasonal climatology).
+
+Outputs (in --output-dir):
+  predictions.csv                 horizon-1 forecasts (Date, Actual, P10, P50, P90, Split, ...)
+  predictions_all_horizons.csv    every (target week, horizon) forecast + baselines
+  metrics.json                    {"scope", "alarm_threshold", "overall", "by_horizon"}
+  metrics_validation.json         validation part of metrics.json (kept for old readers)
+  full_dataset_predictions*.png/html, residuals.png, horizon_mae.png, stratified_*.png
 
 Gaps in the data (rows dropped because of missing values) are NOT drawn as
 empty stretches. The x-axis is "compressed": every row gets the next free
@@ -24,8 +32,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 
-from src import data_ingestion, pipeline, labeling, features, dataset, model, visualization, metrics
-from pytorch_forecasting import TemporalFusionTransformer
+from src import prepare, dataset, visualization, metrics, forecast_eval
 
 
 try:
@@ -97,12 +104,15 @@ def decorate_axis(ax, df: pd.DataFrame, gap_positions: list):
 
 def plot_compressed_predictions(df, gap_positions, title, figsize=(20, 6)):
     x = np.arange(len(df))
+    obs = (df["Observed"] == 1).to_numpy() if "Observed" in df.columns else np.ones(len(df), bool)
     fig, ax = plt.subplots(figsize=figsize)
     decorate_axis(ax, df, gap_positions)
 
     ax.fill_between(x, df["P10"], df["P90"], color="tab:red", alpha=0.25, label="P10-P90 interval")
     ax.plot(x, df["P50"], color="tab:red", linewidth=1.2, label="Prediction (P50)")
-    ax.plot(x, df["Actual"], color="black", linewidth=1.2, label="Actual")
+    ax.plot(x, df["Actual"], color="gray", linewidth=0.8, alpha=0.8, label="Actual (incl. interpolated)")
+    ax.scatter(x[obs], df["Actual"].to_numpy()[obs], s=10, color="black", zorder=3,
+               label="Real measurement (scored)")
 
     ax.set_ylabel("Oxygen [µmol/l]")
     ax.set_title(title)
@@ -114,16 +124,41 @@ def plot_compressed_predictions(df, gap_positions, title, figsize=(20, 6)):
 
 def plot_compressed_residuals(df, gap_positions, figsize=(20, 4)):
     x = np.arange(len(df))
-    residuals = df["Actual"] - df["P50"]
+    obs = (df["Observed"] == 1).to_numpy() if "Observed" in df.columns else np.ones(len(df), bool)
+    residuals = (df["Actual"] - df["P50"]).to_numpy()
     fig, ax = plt.subplots(figsize=figsize)
     decorate_axis(ax, df, gap_positions)
 
     ax.axhline(0, color="black", linewidth=0.8)
-    ax.plot(x, residuals, color="tab:purple", linewidth=1.0, label="Residual (actual - P50)")
+    ax.plot(x, residuals, color="tab:purple", linewidth=0.6, alpha=0.4,
+            label="Residual vs interpolated actual")
+    ax.scatter(x[obs], residuals[obs], s=10, color="tab:purple", zorder=3,
+               label="Residual at real measurement (actual - P50)")
     ax.set_ylabel("Residual [µmol/l]")
-    ax.set_title("Prediction residuals")
+    ax.set_title("Prediction residuals (horizon 1)")
     ax.legend(loc="upper right", ncol=3)
     ax.grid(alpha=0.3)
+    fig.tight_layout()
+    return fig
+
+
+def plot_horizon_mae(results, figsize=(10, 5)):
+    """MAE per forecast horizon: model vs both baselines, per split."""
+    splits = list(results["by_horizon"].keys())
+    fig, axes = plt.subplots(1, len(splits), figsize=figsize, sharey=True, squeeze=False)
+    for ax, split in zip(axes[0], splits):
+        hs = sorted(results["by_horizon"][split], key=int)
+        blocks = [results["by_horizon"][split][h] for h in hs]
+        ax.plot(hs, [b["model"]["mae"] for b in blocks], "o-", color="tab:red", label="Model (P50)")
+        for name, style in (("persistence", "s--"), ("climatology", "^--")):
+            ax.plot(hs, [b["baselines"].get(name, {}).get("mae", np.nan) for b in blocks],
+                    style, color="gray" if name == "persistence" else "tab:blue",
+                    label=f"Baseline: {name}")
+        ax.set_title(f"{split} (real observations only)")
+        ax.set_xlabel("Forecast horizon [weeks ahead]")
+        ax.grid(alpha=0.3)
+    axes[0][0].set_ylabel("MAE [µmol/l]")
+    axes[0][-1].legend()
     fig.tight_layout()
     return fig
 
@@ -136,6 +171,7 @@ def plot_compressed_predictions_interactive(df, gap_positions, title):
     split = df["Split"].to_numpy()
     custom = np.stack([dates, split], axis=-1)
     hover = "%{customdata[0]} (%{customdata[1]})<br>%{y:.1f} µmol/l<extra>%{fullData.name}</extra>"
+    obs = (df["Observed"] == 1).to_numpy() if "Observed" in df.columns else np.ones(len(df), bool)
 
     fig = go.Figure()
 
@@ -157,8 +193,11 @@ def plot_compressed_predictions_interactive(df, gap_positions, title):
                              name="P10-P90 interval", hoverinfo="skip"))
     fig.add_trace(go.Scatter(x=x, y=df["P50"], mode="lines", line=dict(color="crimson", width=1.5),
                              name="Prediction (P50)", customdata=custom, hovertemplate=hover))
-    fig.add_trace(go.Scatter(x=x, y=df["Actual"], mode="lines", line=dict(color="black", width=1.5),
-                             name="Actual", customdata=custom, hovertemplate=hover))
+    fig.add_trace(go.Scatter(x=x, y=df["Actual"], mode="lines", line=dict(color="gray", width=1),
+                             name="Actual (incl. interpolated)", customdata=custom, hovertemplate=hover))
+    fig.add_trace(go.Scatter(x=x[obs], y=df["Actual"].to_numpy()[obs], mode="markers",
+                             marker=dict(color="black", size=5), name="Real measurement",
+                             customdata=custom[obs], hovertemplate=hover))
 
     ticks, labels = date_ticks(df["Date"])
     fig.update_layout(
@@ -172,85 +211,21 @@ def plot_compressed_predictions_interactive(df, gap_positions, title):
     return fig
 
 
-def generate_walk_forward_predictions(
-    tft_model: TemporalFusionTransformer,
-    df: pd.DataFrame,
-    training_dataset,
-    encoder_length: int = 8
-) -> pd.DataFrame:
-    """Generate walk-forward predictions for entire dataset.
-
-    Args:
-        tft_model: Trained model
-        df: Full dataframe
-        training_dataset: TimeSeriesDataSet for predictions
-        encoder_length: Encoder length
-
-    Returns:
-        DataFrame with predictions
-    """
-    predictions_list = []
-    start_idx = encoder_length
-
-    print(f"\nGenerating walk-forward predictions...")
-    print(f"  Dataset size: {len(df)}")
-    print(f"  Predictions to generate: {len(df) - start_idx}")
-
-    tft_model.eval()
-
-    for i in range(start_idx, len(df)):
-        df_context = df.iloc[:i+1].copy()
-
-        try:
-            pred_dataset = training_dataset.__class__.from_dataset(
-                training_dataset,
-                df_context,
-                predict=True,
-                stop_randomization=True
-            )
-
-            with torch.no_grad():
-                raw_predictions = tft_model.predict(
-                    pred_dataset,
-                    mode="raw",
-                    return_x=False
-                )
-
-            if hasattr(raw_predictions, 'prediction'):
-                predictions = raw_predictions.prediction
-            else:
-                predictions = raw_predictions if torch.is_tensor(raw_predictions) else raw_predictions['prediction']
-
-            predictions_np = predictions.cpu().numpy()
-
-            if len(predictions_np) > 0:
-                last_pred = predictions_np[-1, 0, :]
-
-                if len(last_pred) >= 3:
-                    p10, p50, p90 = last_pred[0], last_pred[1], last_pred[2]
-                else:
-                    p10 = p50 = p90 = last_pred[0] if len(last_pred) > 0 else np.nan
-
-                predictions_list.append({
-                    'Date': df.iloc[i]['Date'],
-                    'Actual': df.iloc[i]['O2_umol_L'],
-                    'P10': p10,
-                    'P50': p50,
-                    'P90': p90
-                })
-
-        except Exception as e:
-            print(f"  Warning: Failed at index {i}: {e}")
-            continue
-
-        if (i - start_idx) % 100 == 0:
-            progress = (i - start_idx) / (len(df) - start_idx) * 100
-            print(f"  Progress: {progress:.1f}% ({i - start_idx}/{len(df) - start_idx})")
-
-    results_df = pd.DataFrame(predictions_list)
-    print(f"\nSuccessfully generated {len(results_df)} predictions")
-
-    return results_df
+def convert_to_native(obj):
+    """Recursively convert numpy types to native Python types for JSON."""
+    if isinstance(obj, dict):
+        return {k: convert_to_native(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [convert_to_native(item) for item in obj]
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return None if np.isnan(obj) else float(obj)
+    if isinstance(obj, float) and np.isnan(obj):
+        return None
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    return obj
 
 
 def main():
@@ -260,14 +235,20 @@ def main():
                         help="Path to model checkpoint")
     parser.add_argument("--output-dir", type=str, default="outputs/full_predictions",
                         help="Directory to save results")
-    parser.add_argument("--encoder-length", type=int, default=8,
-                        help="Encoder length (must match training)")
-    parser.add_argument("--decoder-length", type=int, default=4,
-                        help="Decoder length (must match training)")
+    # Kept for backwards compatibility with older notebook cells. Encoder/decoder lengths
+    # and features are now read from the checkpoint, so these are ignored.
+    parser.add_argument("--encoder-length", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--decoder-length", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--train-split-ratio", type=float, default=0.8,
                         help="Train/val split ratio (must match training)")
+    parser.add_argument("--start-date", type=str, default=prepare.MODEL_START_DATE,
+                        help="Drop rows before this date (must match training)")
+    parser.add_argument("--no-reanalysis", action="store_true",
+                        help="Disable Copernicus reanalysis gap-filling (must match training)")
     parser.add_argument("--gap-threshold-days", type=int, default=14,
                         help="Time jump (days) between consecutive rows that counts as a gap")
+    parser.add_argument("--plot-horizons", type=int, nargs="+", default=[1, 4],
+                        help="Horizons to draw full-dataset plots for (1 = one week ahead)")
 
     args = parser.parse_args()
 
@@ -281,209 +262,136 @@ def main():
     output_path.mkdir(parents=True, exist_ok=True)
 
     print("\nLoading and preparing data...")
-    df_combined = data_ingestion.load_and_clean_boknis_data()
-    df_weekly = pipeline.prepare_weekly_series(df_combined, use_reanalysis=True)
-    df_25m = labeling.select_target_series(df_weekly)
-    df_features = features.engineer_features(df_25m, df_weekly)
-    df_labeled = labeling.label_hypoxia_risk(df_features)
-    df_labeled = df_labeled.dropna().reset_index(drop=True)
-
-    print(f"  Data range: {df_labeled['Date'].min()} to {df_labeled['Date'].max()}")
-    print(f"  Total samples: {len(df_labeled)}")
+    df_labeled = prepare.build_model_frame(
+        use_reanalysis=not args.no_reanalysis, start_date=args.start_date
+    )
 
     train_df, val_df = dataset.split_train_validation(
         df_labeled, train_ratio=args.train_split_ratio
     )
-    val_dates = set(pd.to_datetime(val_df["Date"]))
+    val_start = pd.to_datetime(val_df["Date"]).min()
     print(f"  Training rows: {len(train_df)} ({train_df['Date'].min()} to {train_df['Date'].max()})")
     print(f"  Validation rows: {len(val_df)} ({val_df['Date'].min()} to {val_df['Date'].max()})")
 
-    print("\nCreating dataset...")
-    training_dataset = dataset.create_training_dataset(
-        df_labeled,
-        encoder_length=args.encoder_length,
-        decoder_length=args.decoder_length
-    )
-
     print(f"\nLoading model from {args.checkpoint_path}...")
     try:
-        tft_model = TemporalFusionTransformer.load_from_checkpoint(
-            args.checkpoint_path,
-            strict=False
-        )
-        tft_model.eval()
+        tft_model = forecast_eval.load_model(args.checkpoint_path)
         print("  Model loaded successfully")
     except Exception as e:
         print(f"  ERROR: Failed to load model: {e}")
         sys.exit(1)
 
-    predictions_df = generate_walk_forward_predictions(
-        tft_model,
-        df_labeled,
-        training_dataset,
-        encoder_length=args.encoder_length
-    )
-
-    if predictions_df.empty:
+    print("\nPredicting all forecast windows (one batched call)...")
+    forecasts = forecast_eval.predict_windows(tft_model, df_labeled)
+    if forecasts.empty:
         print("ERROR: no predictions were generated.")
         sys.exit(1)
+    table = forecast_eval.attach_truth_and_baselines(forecasts, df_labeled, val_start)
+    print(f"  {len(table)} forecasts, horizons {sorted(table['Horizon'].unique().tolist())}")
 
-    predictions_df["Date"] = pd.to_datetime(predictions_df["Date"])
-    predictions_df = predictions_df.sort_values("Date").reset_index(drop=True)
-    predictions_df["Split"] = np.where(
-        predictions_df["Date"].isin(val_dates), "validation", "training"
-    )
+    all_path = output_path / "predictions_all_horizons.csv"
+    table.to_csv(all_path, index=False)
+    print(f"  Saved: {all_path}")
 
-    gap_positions = find_gap_positions(predictions_df["Date"], args.gap_threshold_days)
-    print(f"\nTime gaps larger than {args.gap_threshold_days} days: {len(gap_positions)}")
-    for pos in gap_positions:
-        before = predictions_df["Date"].iloc[pos - 1].date()
-        after = predictions_df["Date"].iloc[pos].date()
-        print(f"  {before} -> {after}  ({(after - before).days} days skipped)")
-
+    h1 = table[table["Horizon"] == 1].sort_values("Date").reset_index(drop=True)
     predictions_path = output_path / "predictions.csv"
-    predictions_df.to_csv(predictions_path, index=False)
-    print(f"\nPredictions saved to: {predictions_path}")
+    h1[["Date", "Actual", "P10", "P50", "P90", "Split", "Observed",
+        "Baseline_persistence", "Baseline_climatology"]].to_csv(predictions_path, index=False)
+    print(f"  Saved: {predictions_path} (horizon 1)")
 
-    print("\nCalculating metrics...")
-    y_true = predictions_df['Actual'].values
-    y_pred_p10 = predictions_df['P10'].values
-    y_pred_p50 = predictions_df['P50'].values
-    y_pred_p90 = predictions_df['P90'].values
+    print("\nCalculating metrics (real O2 observations only)...")
+    results = metrics.evaluate_forecast_table(table)
+    metrics.print_forecast_report(results)
 
-    evaluation_results = metrics.evaluate_predictions(
-        y_true, y_pred_p10, y_pred_p50, y_pred_p90
-    )
-
-    metrics.print_evaluation_report(evaluation_results)
-
-    val_mask = (predictions_df["Split"] == "validation").values
-    validation_results = None
-    if val_mask.sum() > 0:
-        try:
-            validation_results = metrics.evaluate_predictions(
-                y_true[val_mask], y_pred_p10[val_mask], y_pred_p50[val_mask], y_pred_p90[val_mask]
-            )
-            print("\n" + "-"*80)
-            print("VALIDATION-ONLY METRICS")
-            print("-"*80)
-            metrics.print_evaluation_report(validation_results)
-        except Exception as e:
-            print(f"  Warning: validation-only metrics failed: {e}")
-
-    metrics_path = output_path / "metrics.json"
-
-    def convert_to_native(obj):
-        """Recursively convert numpy types to native Python types"""
-        import numpy as np
-        if isinstance(obj, dict):
-            return {k: convert_to_native(v) for k, v in obj.items()}
-        elif isinstance(obj, list):
-            return [convert_to_native(item) for item in obj]
-        elif isinstance(obj, (np.integer, np.floating)):
-            return float(obj)
-        elif isinstance(obj, np.ndarray):
-            return obj.tolist()
-        return obj
-
-    with open(metrics_path, 'w') as f:
-        json.dump(convert_to_native(evaluation_results), f, indent=2)
-    print(f"\nMetrics saved to: {metrics_path}")
-
-    if validation_results is not None:
-        val_metrics_path = output_path / "metrics_validation.json"
-        with open(val_metrics_path, 'w') as f:
-            json.dump(convert_to_native(validation_results), f, indent=2)
-        print(f"Validation-only metrics saved to: {val_metrics_path}")
+    with open(output_path / "metrics.json", "w") as f:
+        json.dump(convert_to_native(results), f, indent=2)
+    if "validation" in results["overall"]:
+        val_only = {
+            "scope": results["scope"],
+            "alarm_threshold": results["alarm_threshold"],
+            **results["overall"]["validation"],
+            "by_horizon": results["by_horizon"]["validation"],
+        }
+        with open(output_path / "metrics_validation.json", "w") as f:
+            json.dump(convert_to_native(val_only), f, indent=2)
+    print(f"\nMetrics saved to: {output_path / 'metrics.json'}")
 
     print("\nGenerating visualizations...")
+    for h in args.plot_horizons:
+        hdf = table[table["Horizon"] == h].sort_values("Date").reset_index(drop=True)
+        if hdf.empty:
+            continue
+        gaps = find_gap_positions(hdf["Date"], args.gap_threshold_days)
+        suffix = "" if h == 1 else f"_h{h}"
+        fig = plot_compressed_predictions(
+            hdf, gaps,
+            title=f"Model Predictions vs Actual Oxygen - {h} week(s) ahead (gaps removed)",
+        )
+        fig.savefig(output_path / f"full_dataset_predictions{suffix}.png", dpi=200, bbox_inches="tight")
+        plt.close(fig)
+        print(f"  Saved: full_dataset_predictions{suffix}.png")
 
-    fig1 = plot_compressed_predictions(
-        predictions_df,
-        gap_positions,
-        title="Model Predictions vs Actual Oxygen Levels (Full Dataset, gaps removed)",
-        figsize=(20, 6)
-    )
-    fig1_path = output_path / "full_dataset_predictions.png"
-    fig1.savefig(fig1_path, dpi=300, bbox_inches='tight')
-    print(f"  Saved: {fig1_path}")
-    plt.close(fig1)
-
+    gap_positions = find_gap_positions(h1["Date"], args.gap_threshold_days)
     fig2 = plot_compressed_predictions_interactive(
-        predictions_df,
-        gap_positions,
-        title="Model Predictions vs Actual Oxygen Levels (Interactive, gaps removed)"
+        h1, gap_positions,
+        title="Model Predictions vs Actual Oxygen - 1 week ahead (interactive, gaps removed)",
     )
-    fig2_path = output_path / "full_dataset_predictions_interactive.html"
-    fig2.write_html(fig2_path)
-    print(f"  Saved: {fig2_path}")
+    fig2.write_html(output_path / "full_dataset_predictions_interactive.html")
+    print("  Saved: full_dataset_predictions_interactive.html")
 
-    fig3 = plot_compressed_residuals(predictions_df, gap_positions, figsize=(20, 4))
-    fig3_path = output_path / "residuals.png"
-    fig3.savefig(fig3_path, dpi=300, bbox_inches='tight')
-    print(f"  Saved: {fig3_path}")
+    fig3 = plot_compressed_residuals(h1, gap_positions, figsize=(20, 4))
+    fig3.savefig(output_path / "residuals.png", dpi=200, bbox_inches="tight")
     plt.close(fig3)
+    print("  Saved: residuals.png")
 
-    if evaluation_results.get('stratified'):
-        fig4 = visualization.plot_stratified_performance(
-            evaluation_results['stratified'],
-            metric_name='mae',
-            title="MAE by Hypoxia Tier"
-        )
-        fig4_path = output_path / "stratified_mae.png"
-        fig4.savefig(fig4_path, dpi=300, bbox_inches='tight')
-        print(f"  Saved: {fig4_path}")
-        plt.close(fig4)
+    fig4 = plot_horizon_mae(results)
+    fig4.savefig(output_path / "horizon_mae.png", dpi=200, bbox_inches="tight")
+    plt.close(fig4)
+    print("  Saved: horizon_mae.png")
 
-        fig5 = visualization.plot_stratified_performance(
-            evaluation_results['stratified'],
-            metric_name='picp',
-            title="PICP by Hypoxia Tier"
-        )
-        fig5_path = output_path / "stratified_picp.png"
-        fig5.savefig(fig5_path, dpi=300, bbox_inches='tight')
-        print(f"  Saved: {fig5_path}")
-        plt.close(fig5)
+    if "validation" in results["overall"]:
+        strat = results["overall"]["validation"]["stratified"]
+        for metric_name, label in (("mae", "MAE"), ("picp", "PICP")):
+            fig = visualization.plot_stratified_performance(
+                strat, metric_name=metric_name,
+                title=f"{label} by Hypoxia Tier (validation, real observations, all horizons)",
+            )
+            fig.savefig(output_path / f"stratified_{metric_name}.png", dpi=200, bbox_inches="tight")
+            plt.close(fig)
+            print(f"  Saved: stratified_{metric_name}.png")
+
+    def _summary_block(b):
+        return {
+            "n": b["n"],
+            "mae": b["model"]["mae"], "rmse": b["model"]["rmse"], "bias": b["model"]["bias"],
+            "picp": b["picp_p10_p90"],
+            "persistence_mae": b["baselines"].get("persistence", {}).get("mae"),
+            "climatology_mae": b["baselines"].get("climatology", {}).get("mae"),
+            "skill_vs_persistence_mae": b.get("skill_vs_persistence_mae"),
+        }
 
     summary = {
-        'generated_at': datetime.now().isoformat(),
-        'checkpoint_path': args.checkpoint_path,
-        'num_predictions': len(predictions_df),
-        'date_range': {
-            'start': str(predictions_df['Date'].min()),
-            'end': str(predictions_df['Date'].max())
+        "generated_at": datetime.now().isoformat(),
+        "checkpoint_path": args.checkpoint_path,
+        "scope": results["scope"],
+        "num_forecasts": int(len(table)),
+        "num_scored": int((table["Observed"] == 1).sum()),
+        "date_range": {"start": str(table["Date"].min()), "end": str(table["Date"].max())},
+        "split": {
+            "train_split_ratio": args.train_split_ratio,
+            "validation_start": str(val_start),
+            "training_rows": int(len(train_df)),
+            "validation_rows": int(len(val_df)),
         },
-        'split': {
-            'train_split_ratio': args.train_split_ratio,
-            'training_rows': int((predictions_df['Split'] == 'training').sum()),
-            'validation_rows': int((predictions_df['Split'] == 'validation').sum()),
-        },
-        'gaps': {
-            'threshold_days': args.gap_threshold_days,
-            'count': len(gap_positions),
-        },
-        'metrics_summary': {
-            'mae': evaluation_results['standard_metrics']['mae'],
-            'rmse': evaluation_results['standard_metrics']['rmse'],
-            'mape': evaluation_results['standard_metrics']['mape'],
-            'picp': evaluation_results['picp_p10_p90']
-        }
+        "metrics_summary": {split: _summary_block(b) for split, b in results["overall"].items()},
     }
-
-    summary_path = output_path / "summary.json"
-    with open(summary_path, 'w') as f:
-        json.dump(summary, f, indent=2)
+    with open(output_path / "summary.json", "w") as f:
+        json.dump(convert_to_native(summary), f, indent=2)
 
     print("\n" + "="*80)
     print("GENERATION COMPLETE")
     print("="*80)
     print(f"\nAll outputs saved to: {output_path}")
-    print(f"\nKey files:")
-    print(f"  - predictions.csv: Raw prediction data (with Split column)")
-    print(f"  - full_dataset_predictions.png: Main visualization")
-    print(f"  - full_dataset_predictions_interactive.html: Interactive plot")
-    print(f"  - metrics.json / metrics_validation.json: Detailed metrics")
-    print(f"  - summary.json: Summary statistics")
 
 
 if __name__ == "__main__":

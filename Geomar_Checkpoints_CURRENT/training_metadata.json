@@ -1,0 +1,73 @@
+{
+  "training_date": "2026-11-27T13:43:38.583138",
+  "hyperparameters": {
+    "hidden_size": 24,
+    "attention_head_size": 1,
+    "dropout": 0.20526990795364705,
+    "hidden_continuous_size": 16,
+    "learning_rate": 0.0017541893487450805,
+    "lstm_layers": 2,
+    "gradient_clip_val": 0.011715937392307063
+  },
+  "features": [
+    "Temp_C",
+    "Salinity",
+    "NO3",
+    "NO2",
+    "PO4",
+    "Silicate",
+    "Season_sin",
+    "Season_cos",
+    "Years_since_start",
+    "Days_since_prev",
+    "Segment_ID",
+    "O2_umol_L_source",
+    "Chl_a_source",
+    "NO3_source",
+    "PO4_source",
+    "Temp_C_source",
+    "Salinity_source",
+    "Surface_Temp_C",
+    "Surface_O2_umol_L",
+    "Vertical_Temp_Grad",
+    "Vertical_O2_Grad",
+    "O2_Derivative_1W",
+    "Depth1_Chl_a_lag2W",
+    "Depth1_Nitrat_lag2W",
+    "Depth1_Phosphat_lag2W",
+    "Depth1_Temp_lag2W"
+  ],
+  "weight_configuration": {
+    "thresholds": {
+      "watch": 80.0,
+      "hypoxic": 60.0,
+      "severe": 30.0
+    },
+    "tier_weights": {
+      "normoxic": 1.0,
+      "watch": 3.0,
+      "hypoxic": 6.0,
+      "severe": 12.0
+    }
+  },
+  "dataset_info": {
+    "total_samples": 2240,
+    "train_samples": 1792,
+    "val_samples": 448,
+    "date_range": {
+      "start": "1957-05-20 00:00:00",
+      "end": "2023-12-04 00:00:00"
+    },
+    "train_date_range": {
+      "start": "1957-05-20 00:00:00",
+      "end": "2014-11-24 00:00:00"
+    },
+    "val_date_range": {
+      "start": "2014-12-01 00:00:00",
+      "end": "2023-12-04 00:00:00"
+    },
+    "encoder_length": 8,
+    "decoder_length": 4,
+    "batch_size": 64
+  }
+}
