@@ -21,6 +21,65 @@ PLOT_COLUMN = "O2_umol_L_interp"  # interpolated O2, for plots only (pipeline.O2
 CLIMATOLOGY_HALF_WINDOW_WEEKS = 3
 
 
+def _unknown_input_columns(dataset) -> list:
+    """Positions (in the `encoder_cont` / `decoder_cont` tensors) of the inputs the model
+    cannot know in advance, i.e. every real that is not known in advance.
+
+    Known in advance are the `time_varying_known_reals` plus the two inputs the dataset
+    adds by itself (`relative_time_idx`, `encoder_length`): the dataset does not list
+    the latter in `time_varying_known_reals`, but they follow from the calendar."""
+    known = set(dataset.time_varying_known_reals)
+    if getattr(dataset, "add_relative_time_idx", False):
+        known.add("relative_time_idx")
+    if getattr(dataset, "add_encoder_length", False):
+        known.add("encoder_length")
+    unknown = [c for c in dataset.reals if c not in known]
+    return [dataset.reals.index(c) for c in unknown]
+
+
+def hide_future_inputs(x: dict, unknown_idx: list) -> None:
+    """In a batch `x`, set every input the model cannot know in advance to its value at
+    the forecast origin (the last encoder step) for the whole predicted window (in place).
+
+    Inputs known in advance (calendar, relative time index) are left untouched."""
+    if not unknown_idx:
+        return
+    enc = x["encoder_cont"][..., unknown_idx]  # (batch, encoder steps, n unknown)
+    origin = (x["encoder_lengths"] - 1).clamp(min=0).view(-1, 1, 1).expand(-1, 1, enc.shape[-1])
+    x["decoder_cont"][..., unknown_idx] = enc.gather(1, origin)
+
+
+class _CollateWithoutFutureInputs:
+    """Dataloader collate function: stack the samples, then call hide_future_inputs()."""
+
+    def __init__(self, collate_fn, unknown_idx: list):
+        self.collate_fn = collate_fn
+        self.unknown_idx = list(unknown_idx)
+
+    def __call__(self, samples):
+        batch = self.collate_fn(samples)
+        hide_future_inputs(batch[0], self.unknown_idx)
+        return batch
+
+
+def without_future_inputs(dataloader):
+    """Return `dataloader` changed so that the model is only given what a real forecast
+    has (see hide_future_inputs).
+
+    The validation and prediction dataloaders of pytorch-forecasting hand the model the
+    REAL rows of the weeks it predicts ("teacher forcing"). For a measured week those
+    include the water properties of the very cruise whose O2 is being predicted, and
+    `O2_last_obs` is then the target itself. A real forecast has none of that: in the
+    dashboard (forecast_from) the predicted weeks are copies of the last known row. This
+    does the same for every batched validation / prediction, so that early stopping,
+    checkpoint selection and every reported score judge genuine forecasts."""
+    dataset = dataloader.dataset
+    dataloader.collate_fn = _CollateWithoutFutureInputs(
+        dataloader.collate_fn, _unknown_input_columns(dataset)
+    )
+    return dataloader
+
+
 def _checkpoint_for_cpu(checkpoint_path: str):
     """Checkpoint as an in-memory file that loads on a machine WITHOUT a GPU.
 
@@ -78,14 +137,22 @@ def predict_windows(
     df: pd.DataFrame,
     min_prediction_idx: int | None = None,
     batch_size: int = 256,
+    teacher_forcing: bool = False,
 ) -> pd.DataFrame:
     """Forecast every window in `df`.
 
     Returns one row per (window, horizon) with columns
     Time_Idx, Date (target week), Origin_Date (last week the model could see), Horizon
-    (1 = one week ahead), P10, P50, P90. Quantiles are sorted so P10 <= P50 <= P90."""
+    (1 = one week ahead), P10, P50, P90. Quantiles are sorted so P10 <= P50 <= P90.
+
+    teacher_forcing=False (default): the model only gets the inputs of the forecast
+    origin for the predicted weeks, exactly like a real forecast (without_future_inputs).
+    With True the predicted weeks carry their real inputs, which flatters the scores;
+    kept only to reproduce the numbers of earlier runs."""
     ds = build_dataset_like_model(model, df, min_prediction_idx)
     dl = ds.to_dataloader(train=False, batch_size=batch_size, num_workers=0)
+    if not teacher_forcing:
+        dl = without_future_inputs(dl)
 
     pred = model.predict(
         dl,
@@ -150,6 +217,11 @@ def attach_truth_and_baselines(
     Baseline_persistence  the last REAL O2 measurement at or before Origin_Date
                           (what you would forecast with no model at all)
     Baseline_climatology  mean observed O2 for that time of year, training period only
+    Last_Obs_Date         date of that last measurement
+    Weeks_since_last_measurement   age of that measurement in the PREDICTED week. With
+                           roughly monthly cruises a "1 week ahead" forecast of a
+                           measured week is usually based on a 3-6 week old measurement,
+                           so this - not the horizon - says how far ahead a forecast is.
 
     Actual is the model's target column: with causal imputation it equals the real
     measurement on measured weeks (the only weeks that are scored) and the last measurement
@@ -176,6 +248,10 @@ def attach_truth_and_baselines(
         left_on="Origin_Date", right_on="Obs_Date", direction="backward",
     ).set_index("index")
     t["Baseline_persistence"] = last["Baseline_persistence"]
+    t["Last_Obs_Date"] = last["Obs_Date"]
+    t["Weeks_since_last_measurement"] = (
+        (t["Date"] - t["Last_Obs_Date"]).dt.days / 7.0
+    )
 
     # Climatology from training-period observations only (no peeking at validation)
     clim = _climatology(obs[obs["Date"] < val_start])

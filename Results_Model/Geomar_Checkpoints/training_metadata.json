@@ -1,13 +1,13 @@
 {
-  "training_date": "2026-11-27T15:41:12.938203",
+  "training_date": "2026-12-11T14:17:40.191403",
   "hyperparameters": {
-    "hidden_size": 24,
+    "hidden_size": 40,
     "attention_head_size": 2,
-    "dropout": 0.0018552176485959273,
-    "hidden_continuous_size": 20,
-    "learning_rate": 0.0043781303642102315,
-    "lstm_layers": 2,
-    "gradient_clip_val": 0.3566599879501554
+    "dropout": 0.1889095664106982,
+    "hidden_continuous_size": 24,
+    "learning_rate": 0.01421309791146127,
+    "lstm_layers": 1,
+    "gradient_clip_val": 0.3747146347076594
   },
   "features": [
     "encoder_length",
@@ -49,7 +49,7 @@
       "hypoxic": 4.0,
       "severe": 6.0
     },
-    "filled_target_weight": 0.25
+    "filled_target_weight": 0.0
   },
   "dataset_info": {
     "total_samples": 1752,
@@ -69,21 +69,22 @@
     },
     "encoder_length": 52,
     "decoder_length": 4,
-    "batch_size": 32,
+    "batch_size": 64,
     "start_date": "1988-01-01",
     "use_reanalysis": true,
     "scored_observations": {
       "train": 344,
       "val": 72
     },
+    "checkpoint_file": "/content/drive/MyDrive/Geomar_Checkpoints/best_model.ckpt",
     "validation_result": {
-      "mae": 39.01791647551018,
-      "rmse": 53.26896716203756,
-      "bias": 8.641995992204814,
-      "picp_p10_p90": 0.6996466431095406,
-      "persistence_mae": 79.27049469964665,
-      "climatology_mae": 46.284129798282585,
-      "n_scored": 283
+      "mae": 50.11559060411374,
+      "rmse": 67.04678899624304,
+      "bias": 16.890826858769703,
+      "picp_p10_p90": 0.7430555555555556,
+      "persistence_mae": 79.85878472222223,
+      "climatology_mae": 46.17324617033119,
+      "n_scored": 288
     }
   }
 }

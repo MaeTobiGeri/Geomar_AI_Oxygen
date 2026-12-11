@@ -6,6 +6,7 @@ import torch
 
 from src.labeling import identify_hypoxic_episodes, THRESHOLDS
 from src.features import MODEL_KNOWN_REALS, MODEL_UNKNOWN_REALS
+from src import forecast_eval
 
 
 DEFAULT_ENCODER_LENGTH = 8  
@@ -132,11 +133,15 @@ def create_dataloaders(
         num_workers=num_workers,
     )
 
-    val_dataloader = validation.to_dataloader(
+    # Validation must judge genuine forecasts: the predicted weeks only carry the inputs
+    # of the forecast origin (src/forecast_eval.without_future_inputs), not the real
+    # values of the weeks being predicted. Early stopping and checkpoint selection use
+    # this loss. Training batches keep the standard teacher forcing.
+    val_dataloader = forecast_eval.without_future_inputs(validation.to_dataloader(
         train=False,
-        batch_size=batch_size * 10,  
+        batch_size=batch_size * 10,
         num_workers=num_workers,
-    )
+    ))
 
     return train_dataloader, val_dataloader, training
 

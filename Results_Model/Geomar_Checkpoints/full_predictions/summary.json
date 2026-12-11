@@ -1,0 +1,39 @@
+{
+  "generated_at": "2026-12-11T14:18:15.944828",
+  "checkpoint_path": "/content/drive/MyDrive/Geomar_Checkpoints/best_model.ckpt",
+  "scope": "real O2 observations only",
+  "num_forecasts": 6815,
+  "num_scored": 1648,
+  "date_range": {
+    "start": "1989-04-17 00:00:00",
+    "end": "2023-11-13 00:00:00"
+  },
+  "split": {
+    "train_split_ratio": 0.8,
+    "validation_start": "2016-10-17 00:00:00",
+    "training_rows": 1401,
+    "validation_rows": 351
+  },
+  "metrics_summary": {
+    "training": {
+      "n": 1360,
+      "mae": 41.89831650276065,
+      "rmse": 58.748999617836,
+      "bias": 13.435191329270713,
+      "picp": 0.799264705882353,
+      "persistence_mae": 66.19285778186274,
+      "climatology_mae": 38.59941714039722,
+      "skill_vs_persistence_mae": 0.3670266263342833
+    },
+    "validation": {
+      "n": 288,
+      "mae": 50.11559060411374,
+      "rmse": 67.04678899624304,
+      "bias": 16.890826858769703,
+      "picp": 0.7430555555555556,
+      "persistence_mae": 79.85878472222223,
+      "climatology_mae": 46.17324617033119,
+      "skill_vs_persistence_mae": 0.372447367206577
+    }
+  }
+}

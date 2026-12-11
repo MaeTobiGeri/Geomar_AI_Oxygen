@@ -8,9 +8,11 @@ to two baselines (last real measurement, seasonal climatology).
 Outputs (in --output-dir):
   predictions.csv                 horizon-1 forecasts (Date, Actual, P10, P50, P90, Split, ...)
   predictions_all_horizons.csv    every (target week, horizon) forecast + baselines
-  metrics.json                    {"scope", "alarm_threshold", "overall", "by_horizon"}
+  metrics.json                    {"scope", "alarm_threshold", "overall", "by_horizon",
+                                  "hypoxia_week_level", "by_measurement_age"}
   metrics_validation.json         validation part of metrics.json (kept for old readers)
   full_dataset_predictions*.png/html, residuals.png, horizon_mae.png, stratified_*.png
+  hypoxia_detection.png           hypoxia detection, one forecast per measured week
 
 Gaps in the data (rows dropped because of missing values) are NOT drawn as
 empty stretches. The x-axis is "compressed": every row gets the next free
@@ -170,6 +172,60 @@ def plot_horizon_mae(results, figsize=(10, 5)):
     return fig
 
 
+def plot_hypoxia_detection(weeks: pd.DataFrame, stats: dict, title: str, figsize=(20, 6)):
+    """Hypoxia detection for the measured weeks of one split.
+
+    One forecast per measured week (the most recently issued): P10-P90 range, median,
+    the measurement, and the hypoxia line. A hypoxic week the median forecast misses
+    (P50 >= 60 although O2 < 60) is marked with a red ring - the failure an alert
+    system must avoid."""
+    x = np.arange(len(weeks))
+    actual = weeks["Actual"].to_numpy(float)
+    hypoxic = actual < metrics.HYPOXIA_THRESHOLD
+    missed = hypoxic & ~(weeks["P50"].to_numpy(float) < metrics.HYPOXIA_THRESHOLD)
+    false_alarm = ~hypoxic & (weeks["P50"].to_numpy(float) < metrics.HYPOXIA_THRESHOLD)
+
+    fig, ax = plt.subplots(figsize=figsize)
+    ax.axhspan(-5, metrics.HYPOXIA_THRESHOLD, color="tab:red", alpha=0.06)
+    ax.axhline(metrics.HYPOXIA_THRESHOLD, color="tab:red", linestyle="--", linewidth=1,
+               label=f"hypoxia line ({metrics.HYPOXIA_THRESHOLD:g} µmol/l)")
+    ax.vlines(x, weeks["P10"], weeks["P90"], color="tab:orange", alpha=0.35, linewidth=5,
+              label="forecast P10-P90")
+    ax.plot(x, weeks["P50"], "o-", color="tab:orange", linewidth=1, markersize=3,
+            label="forecast P50 (median)")
+    ax.scatter(x[~hypoxic], actual[~hypoxic], s=28, color="black", zorder=4,
+               label="measured O2")
+    ax.scatter(x[hypoxic], actual[hypoxic], s=45, color="tab:red", zorder=5,
+               label="measured O2 - hypoxic week")
+    if missed.any():
+        ax.scatter(x[missed], actual[missed], s=220, facecolors="none", edgecolors="red",
+                   linewidths=2, zorder=6, label="MISSED hypoxic week (forecast >= 60)")
+    if false_alarm.any():
+        ax.scatter(x[false_alarm], actual[false_alarm], s=120, facecolors="none",
+                   edgecolors="tab:blue", linewidths=1.5, zorder=6,
+                   label="false alarm (forecast < 60)")
+
+    ticks, labels = date_ticks(weeks["Date"])
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(labels, rotation=45, ha="right")
+    ax.set_xlim(-1, len(weeks))
+    ax.set_ylim(bottom=max(-5, float(np.nanmin(weeks["P10"])) - 10))
+    ax.set_ylabel("Oxygen [µmol/l]")
+    r = stats["rules"]
+    ap = stats["average_precision"].get("model")
+    ax.set_title(
+        f"{title}: {len(weeks)} measured weeks, {int(hypoxic.sum())} hypoxic - "
+        f"found by forecast < 60: {int(hypoxic.sum()) - int(missed.sum())} of {int(hypoxic.sum())} "
+        f"(recall {r['model P50<60']['recall']:.2f}, precision {r['model P50<60']['precision']:.2f}), "
+        f"average precision {ap:.2f}, error on hypoxic weeks "
+        f"{stats['hypoxic_week_mae']['model']:.0f} µmol/l"
+    )
+    ax.legend(loc="upper right", ncol=3)
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    return fig
+
+
 def plot_compressed_predictions_interactive(df, gap_positions, title):
     import plotly.graph_objects as go
 
@@ -303,6 +359,7 @@ def main():
     h1 = table[table["Horizon"] == 1].sort_values("Date").reset_index(drop=True)
     predictions_path = output_path / "predictions.csv"
     h1[[c for c in ["Date", "Actual", "Actual_interp", "P10", "P50", "P90", "Split", "Observed",
+                    "Last_Obs_Date", "Weeks_since_last_measurement",
                     "Baseline_persistence", "Baseline_climatology"] if c in h1.columns]
        ].to_csv(predictions_path, index=False)
     print(f"  Saved: {predictions_path} (horizon 1)")
@@ -319,6 +376,11 @@ def main():
             "alarm_threshold": results["alarm_threshold"],
             **results["overall"]["validation"],
             "by_horizon": results["by_horizon"]["validation"],
+            "hypoxia_week_level": {
+                **results["hypoxia_week_level"],
+                "by_split": {"validation": results["hypoxia_week_level"]["by_split"]["validation"]},
+            },
+            "by_measurement_age": {"validation": results["by_measurement_age"].get("validation", {})},
         }
         with open(output_path / "metrics_validation.json", "w") as f:
             json.dump(convert_to_native(val_only), f, indent=2)
@@ -368,6 +430,16 @@ def main():
             plt.close(fig)
             print(f"  Saved: stratified_{metric_name}.png")
 
+    # Hypoxia detection, one forecast per measured week - the chart for the question
+    # "does the forecast show every hypoxic week?"
+    measured = metrics.freshest_forecasts(table[table["Observed"] == 1]).sort_values("Date")
+    for split, stats in results["hypoxia_week_level"]["by_split"].items():
+        part = measured[measured["Split"] == split].reset_index(drop=True)
+        fig = plot_hypoxia_detection(part, stats, f"Hypoxia detection - {split} data")
+        fig.savefig(output_path / f"hypoxia_detection_{split}.png", dpi=200, bbox_inches="tight")
+        plt.close(fig)
+        print(f"  Saved: hypoxia_detection_{split}.png")
+
     def _summary_block(b):
         return {
             "n": b["n"],
@@ -376,6 +448,21 @@ def main():
             "persistence_mae": b["baselines"].get("persistence", {}).get("mae"),
             "climatology_mae": b["baselines"].get("climatology", {}).get("mae"),
             "skill_vs_persistence_mae": b.get("skill_vs_persistence_mae"),
+        }
+
+    def _hypoxia_block(d):
+        r = d["rules"]
+        return {
+            "measured_weeks": d["n_weeks"],
+            "hypoxic_weeks": d["n_hypoxic_weeks"],
+            "forecast_below_60": {"recall": r["model P50<60"]["recall"],
+                                  "precision": r["model P50<60"]["precision"],
+                                  "missed_weeks": r["model P50<60"]["missed_weeks"]},
+            "forecast_low_bound_below_60": {"recall": r["model P10<60"]["recall"],
+                                            "precision": r["model P10<60"]["precision"],
+                                            "missed_weeks": r["model P10<60"]["missed_weeks"]},
+            "average_precision": d["average_precision"],
+            "error_on_hypoxic_weeks": d["hypoxic_week_mae"],
         }
 
     summary = {
@@ -392,6 +479,8 @@ def main():
             "validation_rows": int(len(val_df)),
         },
         "metrics_summary": {split: _summary_block(b) for split, b in results["overall"].items()},
+        "hypoxia_detection": {split: _hypoxia_block(d)
+                              for split, d in results["hypoxia_week_level"]["by_split"].items()},
     }
     with open(output_path / "summary.json", "w") as f:
         json.dump(convert_to_native(summary), f, indent=2)

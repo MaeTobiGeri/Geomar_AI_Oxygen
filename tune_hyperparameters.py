@@ -2,14 +2,21 @@
 
 Per SPEC.md §7 / BUILD_PLAN.md Phase 7 the model is re-tuned for the weighted objective.
 
-Objective (changed Nov 2026): the trial score is the validation MAE of the P50 forecast
-on REAL O2 observations only, over all horizons (1-4 weeks), with each forecast mapped to
-the week it predicts (src/forecast_eval.py). The weighted val_loss is still used for early
-stopping inside a trial, but it is no longer what Optuna minimises: it mixes the tier
-weights into the score and was not comparable across settings.
+Objective "hypoxia" (default): the trial score is built around hypoxia detection on
+the validation split, with one forecast per measured week (the most recently issued) -
+see metrics.hypoxia_objective(). It adds the error of the P50 forecast on the hypoxic
+weeks (accurate where it matters) to 100 x (1 - average precision) of "actual < 60"
+(hypoxic weeks ranked above the rest). The overall MAE is dominated by normoxic weeks
+and is therefore not tuned on.
 
-Use --objective tier_mae to minimise the mean of the per-tier MAEs instead (severe /
-hypoxic / watch / normoxic count equally), which favours the low-oxygen tail.
+Other objectives: "mae" (validation MAE of P50 on real O2 observations, all horizons)
+and "tier_mae" (mean of the per-tier MAEs, each tier counting equally).
+
+Forecasts are genuine ones throughout (src/forecast_eval.without_future_inputs): the
+model never gets the inputs of the weeks it predicts. That holds for the validation
+loss used for early stopping and for the score a trial is judged by. The weighted
+val_loss itself is not what Optuna minimises: it mixes the tier weights into the score
+and was not comparable across settings.
 
 Usage:
     python tune_hyperparameters.py --n-trials 50 --output tuned_hyperparameters.json
@@ -32,7 +39,7 @@ CONFIG = {
     "start_date": prepare.MODEL_START_DATE,
     "filled_target_weight": None,
     "decoder_length": 4,
-    "objective": "mae",
+    "objective": "hypoxia",
     "max_epochs": 30,
 }
 _DATA = {}
@@ -71,7 +78,29 @@ def score_model(tft, df, val_df, objective: str = "mae") -> tuple[float, dict]:
         "persistence_mae": v["baselines"].get("persistence", {}).get("mae"),
         "n_scored": v["n"],
     }
-    score = info["val_tier_mae"] if objective == "tier_mae" else info["val_mae"]
+    # Hypoxia detection with one forecast per measured week (the goal the model is
+    # tuned for). Next to the model: the same for the seasonal climatology, so the log
+    # shows directly whether a trial finds more hypoxic weeks than that baseline.
+    scored = table[table["Observed"] == 1] if "Observed" in table.columns else table
+    hyp = metrics.hypoxia_objective(
+        metrics.freshest_forecasts(scored[scored["Split"] == "validation"]))
+    report = res["hypoxia_week_level"]["by_split"]["validation"]
+    info.update({
+        "val_hypoxia_score": hyp["score"],
+        "val_hypoxia_average_precision": hyp["average_precision"],
+        "val_hypoxic_week_mae": hyp["hypoxic_mae"],
+        "val_hypoxia_recall_week": hyp["recall"],
+        "val_hypoxia_precision_week": hyp["precision"],
+        "val_hypoxia_missed_weeks": hyp["missed_weeks"],
+        "climatology_hypoxia_average_precision": report["average_precision"].get("climatology"),
+        "climatology_hypoxic_week_mae": report["hypoxic_week_mae"].get("climatology"),
+    })
+    if objective == "hypoxia":
+        score = hyp["score"]
+    elif objective == "tier_mae":
+        score = info["val_tier_mae"]
+    else:
+        score = info["val_mae"]
     return float(score), info
 
 
@@ -140,7 +169,11 @@ def objective(trial: optuna.Trial) -> float:
     for k, v in info.items():
         trial.set_user_attr(k, None if v is None else float(v))
     print(f"[Trial {trial.number}] {CONFIG['objective']} = {score:.2f}  "
-          f"(val MAE {info.get('val_mae', float('nan')):.1f}, climatology "
+          f"(hypoxia AP {info.get('val_hypoxia_average_precision', float('nan')):.2f}, "
+          f"hypoxic-week MAE {info.get('val_hypoxic_week_mae', float('nan')):.1f}, "
+          f"recall {info.get('val_hypoxia_recall_week', float('nan')):.2f} / precision "
+          f"{info.get('val_hypoxia_precision_week', float('nan')):.2f}; "
+          f"val MAE {info.get('val_mae', float('nan')):.1f}, climatology "
           f"{info.get('climatology_mae') or float('nan'):.1f}, PICP {info.get('val_picp', float('nan')):.2f})")
     return score
 
@@ -163,8 +196,10 @@ def main():
     parser.add_argument("--decoder-length", type=int, default=4,
                         help="Forecast horizon in weeks (fixed, not tuned)")
     parser.add_argument("--max-epochs", type=int, default=30, help="Max epochs per trial")
-    parser.add_argument("--objective", choices=["mae", "tier_mae"], default="mae",
-                        help="mae: validation MAE on real observations; "
+    parser.add_argument("--objective", choices=["hypoxia", "mae", "tier_mae"], default="hypoxia",
+                        help="hypoxia (default): hypoxic-week error + 100 x (1 - average precision) "
+                             "of hypoxia detection, one forecast per measured week; "
+                             "mae: validation MAE on real observations, all horizons; "
                              "tier_mae: mean of per-tier MAEs (favours the hypoxic tail)")
     args = parser.parse_args()
 

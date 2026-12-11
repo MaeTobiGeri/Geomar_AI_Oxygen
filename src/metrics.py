@@ -401,6 +401,156 @@ def detection_scores(y_true: np.ndarray, alarm: np.ndarray, threshold: float = H
             "n_events": int(event.sum()), "n_alarms": int(alarm.sum())}
 
 
+def average_precision(y_true: np.ndarray, score: np.ndarray,
+                      threshold: float = HYPOXIA_THRESHOLD) -> float:
+    """Precision-recall area (average precision) for the event `y_true < threshold`.
+
+    Unlike precision / recall at one cut-off this uses the whole ranking: weeks scored
+    by `score` (higher = more likely hypoxic). 1.0 = every hypoxic week ranked above
+    every normoxic one; a score that carries no information gives the share of hypoxic
+    weeks. Equal scores count as one threshold (same definition as scikit-learn's
+    average_precision_score)."""
+    y_true = np.asarray(y_true, dtype=float)
+    score = np.asarray(score, dtype=float)
+    event = (y_true < threshold).astype(float)
+    if event.sum() == 0:
+        return float("nan")
+    order = np.argsort(-score, kind="stable")
+    s_sorted, e_sorted = score[order], event[order]
+    # last position of every distinct score = one point on the precision-recall curve
+    last_of_score = np.r_[True, s_sorted[1:] != s_sorted[:-1]]
+    tp = e_sorted.cumsum()[last_of_score]
+    precision = tp / (np.flatnonzero(last_of_score) + 1)
+    recall = tp / event.sum()
+    return float(np.sum(np.diff(np.r_[0.0, recall]) * precision))
+
+
+def freshest_forecasts(table: pd.DataFrame) -> pd.DataFrame:
+    """One forecast per predicted week: the most recently issued one (smallest horizon).
+
+    The forecast table has up to `decoder_length` forecasts per measured week (issued
+    1, 2, ... weeks earlier). Counting them all makes every hypoxic week look like
+    several events, so hypoxia detection is judged on one forecast per week."""
+    if "Horizon" not in table.columns:
+        return table
+    return (table.sort_values(["Date", "Horizon"], kind="stable")
+                .drop_duplicates("Date", keep="first"))
+
+
+# Weeks between the last real measurement a forecast is based on and the week it
+# predicts. With roughly monthly cruises this, not the horizon, is how far ahead a
+# forecast really is. Both edges of a bin are inclusive (ages are whole weeks).
+MEASUREMENT_AGE_BINS = [("1-2", 1, 2), ("3-4", 3, 4), ("5-6", 5, 6), ("7-10", 7, 10),
+                        ("11+", 11, np.inf)]
+
+
+def _detection_summary(y: np.ndarray, p10: np.ndarray, p50: np.ndarray,
+                       event: np.ndarray) -> Dict:
+    """Recall / precision of the two model alarm rules plus the median error."""
+    out = {"n": int(len(y)), "n_hypoxic": int(event.sum())}
+    if len(y):
+        for name, alarm in (("P50<60", p50 < HYPOXIA_THRESHOLD), ("P10<60", p10 < HYPOXIA_THRESHOLD)):
+            out[name] = {k: detection_scores(y, alarm)[k] for k in ("recall", "precision", "f1")}
+        out["mae"] = float(np.mean(np.abs(p50 - y)))
+    return out
+
+
+def week_level_detection(t: pd.DataFrame, alarm_t: Optional[float] = None,
+                         climatology_t: Optional[float] = None) -> Dict:
+    """Hypoxia detection with ONE forecast per measured week.
+
+    `t` must already hold a single forecast per week (freshest_forecasts of the scored
+    rows). Reports the model alarm rules next to the same rules for the baselines, so
+    it is direct to see whether the model finds more hypoxic weeks than the seasonal
+    average or the last measurement would.
+
+    Alarm rules: "P50<60" is the dashboard's moderate-risk rule, "P10<60" its low-risk
+    rule (alarm as soon as hypoxia is inside the predicted range - it catches the most
+    weeks at the price of more false alarms). alarm_t / climatology_t are cut-offs tuned
+    on the training split by evaluate_forecast_table()."""
+    y = t["Actual"].to_numpy(float)
+    p10, p50 = t["P10"].to_numpy(float), t["P50"].to_numpy(float)
+    event = y < HYPOXIA_THRESHOLD
+
+    def rule(alarm: np.ndarray) -> Dict:
+        d = detection_scores(y, alarm)
+        d["missed_weeks"] = [d_.strftime("%Y-%m-%d")
+                             for d_ in t.loc[event & ~alarm, "Date"]]
+        return d
+
+    scores = {"model": -p50}
+    rules = {"model P50<60": rule(p50 < HYPOXIA_THRESHOLD),
+             "model P10<60": rule(p10 < HYPOXIA_THRESHOLD)}
+    if alarm_t is not None:
+        rules[f"model P50<{alarm_t:g}"] = rule(p50 < alarm_t)
+    for name in ("persistence", "climatology"):
+        col = f"Baseline_{name}"
+        if col not in t.columns:
+            continue
+        b = t[col].to_numpy(float)
+        ok = np.isfinite(b)
+        scores[name] = np.where(ok, -b, np.inf)
+        rules[f"{name}<60"] = rule(ok & (b < HYPOXIA_THRESHOLD))
+        if name == "climatology" and climatology_t is not None:
+            rules[f"climatology<{climatology_t:g}"] = rule(ok & (b < climatology_t))
+
+    hyp = event.nonzero()[0]
+    hypoxic_mae = {"model": float(np.mean(np.abs(p50[hyp] - y[hyp]))) if len(hyp) else np.nan}
+    for name in ("persistence", "climatology"):
+        col = f"Baseline_{name}"
+        if col in t.columns:
+            b = t[col].to_numpy(float)[hyp]
+            hypoxic_mae[name] = float(np.nanmean(np.abs(b - y[hyp]))) if len(hyp) else np.nan
+
+    by_age = {}
+    if "Weeks_since_last_measurement" in t.columns:
+        age = t["Weeks_since_last_measurement"].to_numpy(float)
+        for label, lo, hi in MEASUREMENT_AGE_BINS:
+            m = (age >= lo) & (age < hi)
+            if m.any():
+                by_age[label] = _detection_summary(y[m], p10[m], p50[m], event[m])
+
+    return {
+        "n_weeks": int(len(t)),
+        "n_hypoxic_weeks": int(event.sum()),
+        "rules": rules,
+        # Threshold-free: how well does the forecast rank hypoxic weeks above the rest?
+        "average_precision": {k: average_precision(y, s) for k, s in scores.items()},
+        # How accurate is the forecast while it is hypoxic?
+        "hypoxic_week_mae": hypoxic_mae,
+        "by_weeks_since_last_measurement": by_age,
+    }
+
+
+def hypoxia_objective(t: pd.DataFrame) -> Dict:
+    """Score for hyperparameter tuning with hypoxia detection as the goal (lower = better).
+
+    `t` holds one forecast per measured week (freshest_forecasts of the scored rows of
+    the split to tune on). The score combines the two things that matter for an alert
+    system, each in µmol/L so they can be added:
+      detection    100 x (1 - average precision) of "actual < 60". One point of average
+                   precision is worth 100 µmol/L, i.e. as much as a 100 µmol/L error on
+                   every hypoxic week.
+      accuracy     mean absolute error of P50 on the hypoxic weeks - being right where
+                   it is hypoxic, not on the far more frequent normoxic weeks.
+    The overall MAE is not part of it: it is dominated by normoxic weeks, so tuning on
+    it trades hypoxia detection for accuracy elsewhere."""
+    y = t["Actual"].to_numpy(float)
+    p50 = t["P50"].to_numpy(float)
+    hyp = y < HYPOXIA_THRESHOLD
+    ap = average_precision(y, -p50)
+    mae = float(np.mean(np.abs(p50[hyp] - y[hyp]))) if hyp.any() else float("nan")
+    alarm = p50 < HYPOXIA_THRESHOLD
+    return {
+        "score": float(mae + 100.0 * (1.0 - ap)),
+        "average_precision": ap,
+        "hypoxic_mae": mae,
+        "recall": float(np.mean(alarm[hyp])) if hyp.any() else float("nan"),
+        "precision": float(np.mean(hyp[alarm])) if alarm.any() else float("nan"),
+        "missed_weeks": int(np.sum(hyp & ~alarm)),
+    }
+
+
 def choose_alarm_threshold(y_true: np.ndarray, p50: np.ndarray,
                            candidates: np.ndarray = None,
                            threshold: float = HYPOXIA_THRESHOLD) -> float:
@@ -454,6 +604,14 @@ def evaluate_forecast_table(table: pd.DataFrame, observed_only: bool = True) -> 
     Scores only weeks with a real O2 measurement (Observed == 1) by default: interpolated
     targets are partly built from the future measurement and flatter every model.
 
+    Besides the per-horizon blocks ("overall", "by_horizon" - each measured week counts
+    once per horizon) it returns two views built around hypoxia detection:
+      hypoxia_week_level      one forecast per measured week (the most recently issued):
+                              model alarm rules vs the same rules for the baselines,
+                              average precision, error on hypoxic weeks
+      by_measurement_age      the same alarm rules grouped by how old the last real
+                              measurement was in the predicted week
+
     Returns {"scope", "alarm_threshold", "overall": {split: block},
              "by_horizon": {split: {"1": block, ...}}}."""
     t = table.dropna(subset=["Actual", "P50"])
@@ -464,17 +622,48 @@ def evaluate_forecast_table(table: pd.DataFrame, observed_only: bool = True) -> 
     alarm_t = (choose_alarm_threshold(train["Actual"].to_numpy(float), train["P50"].to_numpy(float))
                if len(train) else None)
 
+    # Week level: one forecast per measured week, alarm cut-offs tuned on training only
+    weeks = freshest_forecasts(t)
+    train_weeks = weeks[weeks["Split"] == "training"]
+    week_alarm_t = (choose_alarm_threshold(train_weeks["Actual"].to_numpy(float),
+                                           train_weeks["P50"].to_numpy(float))
+                    if len(train_weeks) else None)
+    climatology_t = None
+    if len(train_weeks) and "Baseline_climatology" in train_weeks.columns:
+        climatology_t = choose_alarm_threshold(train_weeks["Actual"].to_numpy(float),
+                                               train_weeks["Baseline_climatology"].to_numpy(float))
+
     result = {
         "scope": "real O2 observations only" if observed_only else "all weeks (incl. imputed)",
         "alarm_threshold": {"rule": "alarm if P50 < t", "t": alarm_t,
                             "chosen_on": "training split, all horizons (max F1)"},
         "overall": {},
         "by_horizon": {},
+        "hypoxia_week_level": {
+            "scope": "one forecast per measured week (the most recently issued)",
+            "alarm_thresholds": {"rule": "alarm if value < t", "model_P50": week_alarm_t,
+                                 "climatology": climatology_t,
+                                 "chosen_on": "training split, week level (max F1)"},
+            "by_split": {},
+        },
+        "by_measurement_age": {},
     }
     for split, s in t.groupby("Split"):
         result["overall"][split] = _block(s, alarm_t)
         result["by_horizon"][split] = {str(int(h)): _block(g, alarm_t)
                                        for h, g in s.groupby("Horizon")}
+        w = weeks[weeks["Split"] == split]
+        result["hypoxia_week_level"]["by_split"][split] = week_level_detection(
+            w, week_alarm_t, climatology_t)
+        if "Weeks_since_last_measurement" in s.columns:
+            age = s["Weeks_since_last_measurement"].to_numpy(float)
+            for label, lo, hi in MEASUREMENT_AGE_BINS:
+                g = s[(age >= lo) & (age <= hi)]
+                if len(g):
+                    result["by_measurement_age"].setdefault(split, {})[label] = _detection_summary(
+                        g["Actual"].to_numpy(float), g["P10"].to_numpy(float),
+                        g["P50"].to_numpy(float),
+                        g["Actual"].to_numpy(float) < HYPOXIA_THRESHOLD)
     return result
 
 
@@ -502,4 +691,34 @@ def print_forecast_report(result: Dict) -> None:
           f"clim = training-period seasonal mean (±3 weeks)")
     print(f"  skill = 1 - MAE_model / MAE_persistence (>0 means the model beats persistence)")
     print(f"  recall/prec: hypoxia (<60) alarm when P50 < 60. Tuned alarm: {a['rule']} with t = {a['t']}")
+
+    # Hypoxia detection with one forecast per measured week - the number that matters
+    # for an alert system, next to the same alarm rules applied to the baselines.
+    wk = result.get("hypoxia_week_level")
+    if wk:
+        print(f"\n  HYPOXIA (<{HYPOXIA_THRESHOLD:g}) DETECTION, one forecast per measured week "
+              f"(the most recently issued)")
+        for split, d in wk["by_split"].items():
+            print(f"  {split}: {d['n_weeks']} measured weeks, {d['n_hypoxic_weeks']} hypoxic")
+            print(f"    {'alarm rule':<24}{'recall':>8}{'prec':>7}{'F1':>7}{'missed':>8}")
+            for name, r in d["rules"].items():
+                print(f"    {name:<24}{r['recall']:>8.2f}{r['precision']:>7.2f}{r['f1']:>7.2f}"
+                      f"{len(r['missed_weeks']):>8}")
+            ap, hm = d["average_precision"], d["hypoxic_week_mae"]
+            def _f(x):
+                return f"{x:.2f}" if x is not None and np.isfinite(x) else "  n/a"
+            print(f"    average precision: model {_f(ap.get('model'))}, persistence "
+                  f"{_f(ap.get('persistence'))}, climatology {_f(ap.get('climatology'))}"
+                  f"   | MAE on hypoxic weeks: model {_f(hm.get('model'))}")
+        ages = result.get("by_measurement_age", {}).get("validation") \
+            or next(iter(result.get("by_measurement_age", {}).values()), None)
+        if ages:
+            print("  by age of the last measurement in the predicted week "
+                  "(validation, all horizons):")
+            def _r(x):
+                return f"{x:.2f}" if np.isfinite(x) else "  n/a"
+            print(f"    {'weeks':<8}{'n':>5}{'hypoxic':>9}{'recall P50':>12}{'recall P10':>12}{'MAE':>8}")
+            for label, b in ages.items():
+                print(f"    {label:<8}{b['n']:>5}{b['n_hypoxic']:>9}{_r(b['P50<60']['recall']):>12}"
+                      f"{_r(b['P10<60']['recall']):>12}{b['mae']:>8.1f}")
     print("=" * 80)

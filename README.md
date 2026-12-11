@@ -112,34 +112,46 @@ Geomar_AI_Oxygen/
 
 ## Model Performance
 
-Based on evaluation with tuned hyperparameters:
+Numbers below are from the checkpoint in `Results_Model/Geomar_Checkpoints` (run of
+2026-12-11, after the causal-imputation fix) on the validation years 2016-10 to 2023-11:
+72 weeks with a real O2 measurement, 15 of them hypoxic. Every forecast is a genuine one,
+i.e. the model only gets the inputs of the forecast origin. They will change once the
+model is re-tuned with the hypoxia objective.
 
-### Classification Metrics (Hypoxia Detection)
-- **ROC-AUC**: 0.950 (expected: 0.7-0.85, exceeded)
-- **F1 Score**: 0.777 (expected: 0.2-0.4, exceeded)
-- **Precision**: 0.821
-- **Recall**: 0.738
+### Hypoxia Detection (O2 < 60), One Forecast per Measured Week
 
-### Regression Metrics
-- **Train Correlation**: 0.987
-- **Train RMSE**: 26.6 µmol/L (weighted)
-- **Val Correlation**: 0.970
-- **Val RMSE**: 6.5 µmol/L (weighted)
+| Alarm rule | Recall | Precision |
+|---|---|---|
+| Forecast median below 60 (moderate risk) | 0.80 (12 of 15) | 0.63 |
+| Forecast lower bound (P10) below 60 (low risk) | 1.00 (15 of 15) | 0.37 |
+| Seasonal climatology below 60 (baseline) | 0.60 | 0.90 |
+| Last measurement below 60 (baseline) | 0.40 | 0.38 |
 
-### vs. Persistence Baseline
-- **88.2% improvement** on hypoxic samples (16.1 vs 135.8 µmol/L RMSE)
+Average precision over all alarm thresholds: forecast 0.84, climatology 0.85.
+
+### Error (Median Forecast, All Measured Weeks, Horizons 1-4)
+
+- **MAE**: model 50.1 µmol/L, climatology 46.2, persistence 79.9
+- **RMSE**: model 67.0 µmol/L, climatology 60.1, persistence 102.9
+- **P10-P90 coverage**: 0.74 (target 0.80)
+
+The model finds more hypoxic weeks than the baselines but is otherwise not yet more
+accurate than the seasonal average.
 
 ## Configuration
 
 ### Hypoxia Thresholds (SPEC.md §6.1)
-- **Severe**: < 30 µmol/L (weight: 12.0)
-- **Hypoxic**: < 60 µmol/L (weight: 6.0)
-- **Watch**: < 120 µmol/L (weight: 3.0)
-- **Normoxic**: ≥ 120 µmol/L (weight: 1.0)
+- **Severe**: < 30 µmol/L (weight: 6.0)
+- **Hypoxic**: < 60 µmol/L (weight: 4.0)
+- **Watch**: < 80 µmol/L (weight: 2.0)
+- **Normoxic**: ≥ 80 µmol/L (weight: 1.0)
+
+Weeks without a real measurement get weight 0 (causal imputation: their value is only
+the last measurement carried forward), so the model is trained on real cruises only.
 
 ### Model Architecture
 - **Type**: Temporal Fusion Transformer
-- **Encoder length**: 8 weeks (lookback window)
+- **Encoder length**: tuned (8-52 weeks; the default in `train.py` is 8, the last tuned run used 52)
 - **Decoder length**: 4 weeks (forecast horizon)
 - **Loss function**: QuantileLoss with weighted samples
 - **Quantiles**: [0.1, 0.5, 0.9] (P10/P50/P90)
@@ -147,13 +159,13 @@ Based on evaluation with tuned hyperparameters:
 ### Default Hyperparameters
 ```python
 {
-    "hidden_size": 32,
-    "attention_head_size": 4,
+    "hidden_size": 16,
+    "attention_head_size": 1,
     "dropout": 0.1,
-    "hidden_continuous_size": 20,
-    "learning_rate": 0.016,
-    "lstm_layers": 2,
-    "gradient_clip_val": 0.83
+    "hidden_continuous_size": 8,
+    "learning_rate": 0.03,
+    "lstm_layers": 1,
+    "gradient_clip_val": 0.1
 }
 ```
 
